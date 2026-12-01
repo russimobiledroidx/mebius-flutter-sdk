@@ -218,24 +218,31 @@ class BroadcastEngine {
   /// leaves the stream uncapped rather than failing to go live — an unbudgeted
   /// broadcast beats no broadcast, and the caller learns from the stats either
   /// way.
+  ///
+  /// It also keeps the frame rate: WebRTC's default ("balanced") answered the
+  /// low start-up bandwidth estimate (~300 kbps) by cutting the SOURCE to
+  /// 10 fps for the first ~20 s of every live, and the host's own preview — fed
+  /// by the same source — stuttered with it. Maintain-framerate lowers only the
+  /// resolution while bandwidth ramps up.
   Future<void> _applyBitrateCap(RTCPeerConnection pc) async {
     final kbps = maxBitrateKbps;
-    if (kbps == null || kbps <= 0) {
-      return;
-    }
+    final cap = kbps != null && kbps > 0;
     try {
       final senders = await pc.getSenders();
       for (final sender in senders) {
         if (sender.track?.kind != 'video') {
           continue;
         }
-        final params = sender.parameters;
-        final encodings = params.encodings;
-        if (encodings == null || encodings.isEmpty) {
-          params.encodings = [RTCRtpEncoding(maxBitrate: kbps * 1000)];
-        } else {
-          for (final e in encodings) {
-            e.maxBitrate = kbps * 1000;
+        final params = sender.parameters
+          ..degradationPreference = RTCDegradationPreference.MAINTAIN_FRAMERATE;
+        if (cap) {
+          final encodings = params.encodings;
+          if (encodings == null || encodings.isEmpty) {
+            params.encodings = [RTCRtpEncoding(maxBitrate: kbps * 1000)];
+          } else {
+            for (final e in encodings) {
+              e.maxBitrate = kbps * 1000;
+            }
           }
         }
         await sender.setParameters(params);
