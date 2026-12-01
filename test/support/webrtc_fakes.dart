@@ -45,9 +45,12 @@ class FakeSender extends Fake implements RTCRtpSender {}
 /// A peer connection that lets start() complete. [closeThrows] makes [close]
 /// fail, to prove stop() still tears the rest down and DELETEs the resource.
 class FakePeerConnection extends Fake implements RTCPeerConnection {
-  FakePeerConnection({this.closeThrows = false});
+  FakePeerConnection({this.closeThrows = false, this.offerSdp = 'v=0'});
 
   final bool closeThrows;
+  final String offerSdp;
+  RTCSessionDescription? local;
+  RTCSessionDescription? remote;
   bool closed = false;
   bool disposed = false;
 
@@ -75,13 +78,15 @@ class FakePeerConnection extends Fake implements RTCPeerConnection {
   Future<RTCSessionDescription> createOffer([
     Map<String, dynamic>? constraints,
   ]) async =>
-      RTCSessionDescription('v=0', 'offer');
+      RTCSessionDescription(offerSdp, 'offer');
 
   @override
-  Future<void> setLocalDescription(RTCSessionDescription description) async {}
+  Future<void> setLocalDescription(RTCSessionDescription description) async =>
+      local = description;
 
   @override
-  Future<void> setRemoteDescription(RTCSessionDescription description) async {}
+  Future<void> setRemoteDescription(RTCSessionDescription description) async =>
+      remote = description;
 
   @override
   Future<List<StatsReport>> getStats([MediaStreamTrack? track]) async =>
@@ -107,6 +112,7 @@ class FakePeerConnection extends Fake implements RTCPeerConnection {
 class RecordingSignaling {
   RecordingSignaling({
     this.location = 'https://gw.example/whip/s/resource-1',
+    this.answerSdp = 'v=0',
   }) {
     signaling = GatewaySignaling(
       gateway: 'https://gw.example',
@@ -114,7 +120,8 @@ class RecordingSignaling {
       httpClient: MockClient((req) async {
         requests.add('${req.method} ${req.url.path}');
         if (req.method == 'POST') {
-          return http.Response('v=0', 201, headers: {'location': location});
+          offers.add(req.body);
+          return http.Response(answerSdp, 201, headers: {'location': location});
         }
         return http.Response('', 200);
       }),
@@ -122,7 +129,9 @@ class RecordingSignaling {
   }
 
   final String location;
+  final String answerSdp;
   final List<String> requests = <String>[];
+  final List<String> offers = <String>[];
   late final GatewaySignaling signaling;
 
   bool get deleted => requests.any((r) => r.startsWith('DELETE'));
