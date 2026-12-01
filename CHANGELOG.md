@@ -1,3 +1,17 @@
+## 0.8.3
+
+- Broadcast audio survives packet loss. The published Opus stream now carries
+  in-band FEC (`useinbandfec=1`): each packet also holds a low-bitrate copy of
+  the previous one, so a single lost packet is rebuilt by the receiver instead
+  of being heard as a crackle. The media server sends no retransmissions, and
+  production publish sessions were losing 1-3 RTP packets every few seconds,
+  which the PK opponent and viewers heard. The offer is munged before
+  `setLocalDescription`, and the gateway's answer before
+  `setRemoteDescription`, because libwebrtc configures the Opus encoder from
+  the answer. Other Opus fmtp parameters are kept. DTX (`usedtx`) is removed
+  from both: it stops sending on silence, which starves the CDN's AAC
+  transcode.
+
 ## 0.8.2
 
 - Broadcasts keep their frame rate when bandwidth is low. The video sender

@@ -188,13 +188,19 @@ class BroadcastEngine {
       await preferH264(pc);
       await _applyBitrateCap(pc);
 
-      final offer = await pc.createOffer();
+      final created = await pc.createOffer();
+      final offer = RTCSessionDescription(
+        opusFec(created.sdp ?? ''),
+        created.type,
+      );
       await pc.setLocalDescription(offer);
 
       final result = await signaling.publishOffer(streamId, offer.sdp ?? '');
       _resourceUrl = result.resourceUrl;
+      // The answer too: libwebrtc configures the Opus ENCODER from the remote
+      // description's fmtp, so FEC is only sent if the answer asks for it.
       await pc.setRemoteDescription(
-        RTCSessionDescription(result.answerSdp, 'answer'),
+        RTCSessionDescription(opusFec(result.answerSdp), 'answer'),
       );
     } on Object {
       await stop();
@@ -414,6 +420,48 @@ final List<RTCRtpCodecCapability> h264FirstCodecs = <RTCRtpCodecCapability>[
   RTCRtpCodecCapability(mimeType: 'video/H264', clockRate: 90000),
   RTCRtpCodecCapability(mimeType: 'video/VP8', clockRate: 90000),
 ];
+
+/// Turns on Opus in-band FEC and keeps DTX off in [sdp].
+///
+/// The media server sends no retransmissions, so every lost Opus packet was a
+/// crackle for the opponent and the viewers. With `useinbandfec=1` each packet
+/// carries a low-bitrate copy of the previous one, and the receiver rebuilds a
+/// single lost packet from the next. `usedtx` is dropped: DTX stops sending on
+/// silence, which starves the CDN's AAC transcode.
+///
+/// Every other fmtp parameter is kept. An Opus payload type with no fmtp line
+/// gets one, right after its rtpmap. SDP without Opus is returned unchanged.
+String opusFec(String sdp) {
+  final eol = sdp.contains('\r\n') ? '\r\n' : '\n';
+  final lines = sdp.split(eol);
+  final opus = RegExp(r'^a=rtpmap:(\d+) opus/', caseSensitive: false);
+  final pts = lines
+      .map((l) => opus.firstMatch(l)?.group(1))
+      .whereType<String>()
+      .toSet();
+  final out = <String>[];
+  for (final line in lines) {
+    final fmtp = RegExp(r'^a=fmtp:(\d+) (.*)$').firstMatch(line);
+    if (fmtp != null && pts.contains(fmtp.group(1))) {
+      final params = fmtp.group(2)!.split(';').where((p) {
+        final key = p.split('=').first.trim().toLowerCase();
+        return p.trim().isNotEmpty && key != 'useinbandfec' && key != 'usedtx';
+      });
+      out.add(
+        'a=fmtp:${fmtp.group(1)} ${[...params, 'useinbandfec=1'].join(';')}',
+      );
+      pts.remove(fmtp.group(1));
+      continue;
+    }
+    out.add(line);
+  }
+  // Opus payload types that had no fmtp line: add one after the rtpmap.
+  for (final pt in pts) {
+    final i = out.indexWhere((l) => l.startsWith('a=rtpmap:$pt '));
+    out.insert(i + 1, 'a=fmtp:$pt useinbandfec=1');
+  }
+  return out.join(eol);
+}
 
 /// The default [BroadcastEngine.muteMicrophone]: mute at the audio device
 /// module. iOS uses `inputMixer`, which keeps the audio engine running (so
