@@ -1,3 +1,14 @@
+## 0.8.2
+
+- Broadcasts keep their frame rate when bandwidth is low. The video sender
+  now uses `degradationPreference: maintainFramerate` (WebRTC's default was
+  `balanced`). At go-live the bandwidth estimate starts near 300 kbps, and
+  `balanced` answered it by cutting the source to 10 fps for the first ~20 s;
+  because the host's own preview is fed by the same source, the host saw the
+  stutter too. Now only the resolution drops while the estimate ramps up, and
+  the preview stays at the capture frame rate. Applied even when
+  `maxBitrateKbps` is null.
+
 ## 0.8.1
 
 - `MebiusBroadcaster.setMicEnabled(enabled: false)` no longer stalls web
