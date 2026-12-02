@@ -190,7 +190,7 @@ class BroadcastEngine {
 
       final created = await pc.createOffer();
       final offer = RTCSessionDescription(
-        opusFec(created.sdp ?? ''),
+        opusPublish(created.sdp ?? ''),
         created.type,
       );
       await pc.setLocalDescription(offer);
@@ -198,9 +198,10 @@ class BroadcastEngine {
       final result = await signaling.publishOffer(streamId, offer.sdp ?? '');
       _resourceUrl = result.resourceUrl;
       // The answer too: libwebrtc configures the Opus ENCODER from the remote
-      // description's fmtp, so FEC is only sent if the answer asks for it.
+      // description's fmtp, so FEC, bitrate and stereo only take effect if the
+      // answer asks for them.
       await pc.setRemoteDescription(
-        RTCSessionDescription(opusFec(result.answerSdp), 'answer'),
+        RTCSessionDescription(opusPublish(result.answerSdp), 'answer'),
       );
     } on Object {
       await stop();
@@ -421,17 +422,39 @@ final List<RTCRtpCodecCapability> h264FirstCodecs = <RTCRtpCodecCapability>[
   RTCRtpCodecCapability(mimeType: 'video/VP8', clockRate: 90000),
 ];
 
-/// Turns on Opus in-band FEC and keeps DTX off in [sdp].
+/// Target average bitrate of the published Opus stream, in bits/s.
 ///
-/// The media server sends no retransmissions, so every lost Opus packet was a
-/// crackle for the opponent and the viewers. With `useinbandfec=1` each packet
-/// carries a low-bitrate copy of the previous one, and the receiver rebuilds a
-/// single lost packet from the next. `usedtx` is dropped: DTX stops sending on
-/// silence, which starves the CDN's AAC transcode.
+/// libwebrtc's default (~32 kbps mono) is voice-grade: music the host plays
+/// came out crackly and pumping. 128 kbps stereo is transparent for music.
+/// Tune after a device test; Opus accepts 6000-510000.
+const int opusMaxAverageBitrate = 128000;
+
+/// Opus fmtp parameters forced on the published stream, in this order.
 ///
-/// Every other fmtp parameter is kept. An Opus payload type with no fmtp line
-/// gets one, right after its rtpmap. SDP without Opus is returned unchanged.
-String opusFec(String sdp) {
+/// - `useinbandfec=1`: the media server sends no retransmissions, so every
+///   lost Opus packet was a crackle for the opponent and the viewers. With
+///   FEC each packet carries a low-bitrate copy of the previous one, and the
+///   receiver rebuilds a single lost packet from the next.
+/// - `maxaveragebitrate`: see [opusMaxAverageBitrate].
+/// - `stereo=1`, `sprop-stereo=1`: encode and declare two channels, so music
+///   is not folded to mono.
+const Map<String, String> opusPublishParams = <String, String>{
+  'useinbandfec': '1',
+  'maxaveragebitrate': '$opusMaxAverageBitrate',
+  'stereo': '1',
+  'sprop-stereo': '1',
+};
+
+/// Sets [opusPublishParams] on every Opus payload type in [sdp] and drops
+/// DTX (`usedtx`): DTX stops sending on silence, which starves the CDN's AAC
+/// transcode.
+///
+/// Applied to the publish offer and to the gateway's answer: libwebrtc
+/// configures the Opus ENCODER (FEC, bitrate, channels) from the remote
+/// description's fmtp. Every other fmtp parameter is kept; a forced one
+/// already present is replaced. An Opus payload type with no fmtp line gets
+/// one, right after its rtpmap. SDP without Opus is returned unchanged.
+String opusPublish(String sdp) {
   final eol = sdp.contains('\r\n') ? '\r\n' : '\n';
   final lines = sdp.split(eol);
   final opus = RegExp(r'^a=rtpmap:(\d+) opus/', caseSensitive: false);
@@ -439,17 +462,20 @@ String opusFec(String sdp) {
       .map((l) => opus.firstMatch(l)?.group(1))
       .whereType<String>()
       .toSet();
+  final forced = [
+    for (final e in opusPublishParams.entries) '${e.key}=${e.value}',
+  ];
   final out = <String>[];
   for (final line in lines) {
     final fmtp = RegExp(r'^a=fmtp:(\d+) (.*)$').firstMatch(line);
     if (fmtp != null && pts.contains(fmtp.group(1))) {
       final params = fmtp.group(2)!.split(';').where((p) {
         final key = p.split('=').first.trim().toLowerCase();
-        return p.trim().isNotEmpty && key != 'useinbandfec' && key != 'usedtx';
+        return p.trim().isNotEmpty &&
+            key != 'usedtx' &&
+            !opusPublishParams.containsKey(key);
       });
-      out.add(
-        'a=fmtp:${fmtp.group(1)} ${[...params, 'useinbandfec=1'].join(';')}',
-      );
+      out.add('a=fmtp:${fmtp.group(1)} ${[...params, ...forced].join(';')}');
       pts.remove(fmtp.group(1));
       continue;
     }
@@ -458,7 +484,7 @@ String opusFec(String sdp) {
   // Opus payload types that had no fmtp line: add one after the rtpmap.
   for (final pt in pts) {
     final i = out.indexWhere((l) => l.startsWith('a=rtpmap:$pt '));
-    out.insert(i + 1, 'a=fmtp:$pt useinbandfec=1');
+    out.insert(i + 1, 'a=fmtp:$pt ${forced.join(';')}');
   }
   return out.join(eol);
 }

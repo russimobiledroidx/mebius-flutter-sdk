@@ -28,63 +28,84 @@ String offer(List<String> audio) => [
       '',
     ].join('\r\n');
 
+// What every Opus fmtp line ends with after munging.
+const forced = 'useinbandfec=1;maxaveragebitrate=128000;stereo=1;sprop-stereo=1';
+
 void main() {
-  group('opusFec', () {
-    test('turns FEC on and keeps the other opus params', () {
-      final out = opusFec(
+  test('forced params are FEC, 128 kbps and stereo', () {
+    expect(opusMaxAverageBitrate, 128000);
+    expect(opusPublishParams, {
+      'useinbandfec': '1',
+      'maxaveragebitrate': '128000',
+      'stereo': '1',
+      'sprop-stereo': '1',
+    });
+  });
+
+  group('opusPublish', () {
+    test('sets FEC, bitrate and stereo and keeps the other opus params', () {
+      final out = opusPublish(
         offer([
           'a=rtpmap:111 opus/48000/2',
           'a=rtcp-fb:111 transport-cc',
-          'a=fmtp:111 minptime=10;useinbandfec=0;stereo=1',
+          'a=fmtp:111 minptime=10;useinbandfec=0;stereo=0;maxaveragebitrate=32000',
         ]),
       );
-      expect(
-        out,
-        contains('a=fmtp:111 minptime=10;stereo=1;useinbandfec=1\r\n'),
-      );
+      expect(out, contains('a=fmtp:111 minptime=10;$forced\r\n'));
       expect(out, isNot(contains('useinbandfec=0')));
+      expect(out, isNot(contains('stereo=0')));
+      expect(out, isNot(contains('32000')));
     });
 
     test('drops usedtx', () {
-      final out = opusFec(
+      final out = opusPublish(
         offer([
           'a=rtpmap:111 opus/48000/2',
           'a=fmtp:111 minptime=10;usedtx=1;useinbandfec=1',
         ]),
       );
-      expect(out, contains('a=fmtp:111 minptime=10;useinbandfec=1\r\n'));
+      expect(out, contains('a=fmtp:111 minptime=10;$forced\r\n'));
       expect(out, isNot(contains('usedtx')));
     });
 
     test('adds an fmtp line after the rtpmap when opus has none', () {
-      final out = opusFec(offer(['a=rtpmap:111 opus/48000/2']));
+      final out = opusPublish(offer(['a=rtpmap:111 opus/48000/2']));
       expect(
         out,
-        contains('a=rtpmap:111 opus/48000/2\r\na=fmtp:111 useinbandfec=1\r\n'),
+        contains('a=rtpmap:111 opus/48000/2\r\na=fmtp:111 $forced\r\n'),
       );
     });
 
-    test('leaves every other line alone', () {
+    test('is idempotent and leaves every other line alone', () {
       final input = offer([
         'a=rtpmap:111 opus/48000/2',
-        'a=fmtp:111 minptime=10;useinbandfec=1',
+        'a=fmtp:111 minptime=10;$forced',
       ]);
-      expect(opusFec(input), input);
+      expect(opusPublish(input), input);
+      expect(opusPublish(opusPublish(input)), input);
+      // RED keeps its own fmtp.
+      expect(opusPublish(input), contains('a=fmtp:63 111/111\r\n'));
+    });
+
+    test('LF-only SDP keeps LF', () {
+      const sdp = 'v=0\nm=audio 9 UDP/TLS/RTP/SAVPF 111\n'
+          'a=rtpmap:111 opus/48000/2\na=fmtp:111 minptime=10\n';
       expect(
-        opusFec(input).split('\r\n'),
-        hasLength(input.split('\r\n').length),
+        opusPublish(sdp),
+        'v=0\nm=audio 9 UDP/TLS/RTP/SAVPF 111\n'
+        'a=rtpmap:111 opus/48000/2\na=fmtp:111 minptime=10;$forced\n',
       );
     });
 
     test('SDP without opus is unchanged', () {
       const sdp =
           'v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 H264/90000\r\n';
-      expect(opusFec(sdp), sdp);
-      expect(opusFec(''), '');
+      expect(opusPublish(sdp), sdp);
+      expect(opusPublish(''), '');
     });
   });
 
-  test('start() publishes and applies FEC on both descriptions', () async {
+  test('start() munges the offer, the POSTed offer and the answer', () async {
     const sdp = 'v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n'
         'a=rtpmap:111 opus/48000/2\r\na=fmtp:111 minptime=10;usedtx=1\r\n';
     final pc = FakePeerConnection(offerSdp: sdp);
@@ -99,9 +120,9 @@ void main() {
 
     await engine.start('s');
 
-    const fec = 'a=fmtp:111 minptime=10;useinbandfec=1';
-    expect(pc.local?.sdp, contains(fec));
-    expect(gw.offers.single, contains(fec));
-    expect(pc.remote?.sdp, contains(fec));
+    const fmtp = 'a=fmtp:111 minptime=10;$forced';
+    expect(pc.local?.sdp, contains(fmtp));
+    expect(gw.offers.single, contains(fmtp));
+    expect(pc.remote?.sdp, contains(fmtp));
   });
 }

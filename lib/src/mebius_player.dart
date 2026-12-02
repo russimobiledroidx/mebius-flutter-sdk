@@ -292,8 +292,18 @@ class MebiusPlayer {
     _emit(const MebiusPlayerEvent(MebiusPlayerEventType.ended));
   }
 
-  /// Sets the playback volume. [volume] is clamped to the range 0..1.
+  /// Sets the playback gain: 0 mutes, 1.0 is unity (the stream as sent).
+  ///
+  /// On the real-time route (`createMonitor`) values above 1.0 amplify the
+  /// stream's audio, up to [maxVolume]; loud input then clips, so stay near
+  /// 1.0-3.0. The gain is kept across reopens (quality change, recovery, route
+  /// failover) and applied to every new audio track. The CDN routes play
+  /// through the platform player, which stops at 1.0. [volume] is clamped to
+  /// 0..[maxVolume].
   Future<void> setVolume(double volume) => _engine.setVolume(volume);
+
+  /// Highest gain [setVolume] accepts (libwebrtc's remote audio gain limit).
+  static const double maxVolume = PlaybackEngine.maxVolume;
 
   /// Stops playback (if active) and permanently releases this player.
   Future<void> dispose() async {
