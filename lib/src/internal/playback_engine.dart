@@ -11,6 +11,7 @@
 // ignore_for_file: public_member_api_docs
 
 import 'dart:async';
+import 'dart:math' show min;
 
 import 'package:clock/clock.dart';
 import 'package:flutter/foundation.dart';
@@ -743,6 +744,11 @@ class PlaybackEngine {
       if (_pc == pc && event.streams.isNotEmpty) {
         _remoteStream = event.streams.first;
       }
+      // Each new audio track (first open, reopen, recovery) gets the volume
+      // set before it arrived.
+      if (_pc == pc && event.track.kind == 'audio') {
+        unawaited(_applyTrackVolume(event.track));
+      }
     };
 
     await pc.addTransceiver(
@@ -888,12 +894,35 @@ class PlaybackEngine {
     }
   }
 
-  /// Sets the playback volume in the range 0..1.
+  /// Highest gain the real-time route accepts: libwebrtc's remote audio
+  /// source takes a gain in 0..10.
+  static const double maxVolume = 10;
+
+  /// Sets the playback volume: 0 mutes, 1.0 is unity gain.
+  ///
+  /// Above 1.0 the real-time route amplifies the decoded audio (up to
+  /// [maxVolume]; loud input clips). The scale route's platform player stops
+  /// at 1.0.
   Future<void> setVolume(double volume) async {
-    _volume = volume.clamp(0.0, 1.0);
-    await _videoController?.setVolume(_volume);
+    _volume = volume.clamp(0.0, maxVolume);
+    await _videoController?.setVolume(min(_volume, 1));
     for (final track in _remoteStream?.getAudioTracks() ?? <MediaStreamTrack>[]) {
-      track.enabled = _volume > 0;
+      await _applyTrackVolume(track);
+    }
+  }
+
+  /// Sets the gain of one remote audio track. Replaced in tests.
+  @visibleForTesting
+  Future<void> Function(double volume, MediaStreamTrack track) setTrackVolume =
+      Helper.setVolume;
+
+  Future<void> _applyTrackVolume(MediaStreamTrack track) async {
+    track.enabled = _volume > 0;
+    try {
+      await setTrackVolume(_volume, track);
+    } on Object catch (_) {
+      // A track already gone from the plugin's registry (route closing): the
+      // next track gets the volume when it arrives.
     }
   }
 

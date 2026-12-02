@@ -1,3 +1,23 @@
+## 0.8.4
+
+- Broadcast audio is music-grade. The published Opus stream now asks for
+  `maxaveragebitrate=128000;stereo=1;sprop-stereo=1` next to the in-band FEC
+  from 0.8.3. libwebrtc's default (~32 kbps mono) is voice-grade: music the
+  host played crackled and pumped for the PK opponent and the viewers. Applied
+  the same way as FEC: to the offer before `setLocalDescription` and to the
+  gateway's answer before `setRemoteDescription` (libwebrtc configures the
+  encoder from the answer). Forced values replace any already present; other
+  fmtp parameters are kept; DTX stays off. The bitrate is one constant
+  (`opusMaxAverageBitrate`).
+- `MebiusPlayer.setVolume` takes a gain, not just 0..1. 0 mutes and 1.0 is
+  unity, as before; on the real-time route (`createMonitor`) values above 1.0
+  amplify the stream's audio, up to `MebiusPlayer.maxVolume` (10.0, libwebrtc's
+  limit; loud input clips). The gain now reaches the native audio track
+  (`Helper.setVolume`), where it used to only enable or disable it, and it is
+  re-applied to every new audio track: a volume set before the track arrived,
+  or kept across a quality reopen, recovery or route failover, used to be lost.
+  The CDN routes play through the platform player and stop at 1.0.
+
 ## 0.8.3
 
 - Broadcast audio survives packet loss. The published Opus stream now carries
