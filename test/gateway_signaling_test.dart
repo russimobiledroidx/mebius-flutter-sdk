@@ -7,6 +7,8 @@ import 'package:http/testing.dart';
 import 'package:mebius/mebius.dart';
 import 'package:mebius/src/internal/gateway_signaling.dart';
 
+import 'support/redirecting_client.dart';
+
 void main() {
   group('GatewaySignaling engine contract', () {
     test('route probe answers from the status line; a live FLV body never ends', () async {
@@ -44,6 +46,42 @@ void main() {
       await expectLater(
         sig.ensureScaleReachable('s', 'https://engine.example/d/fast/s?token=tok'),
         throwsA(isA<MebiusError>()),
+      );
+    });
+
+    test('a 401/403 from the CDN after the redirect is a route failure, '
+        'not an expired token', () async {
+      // The gateway accepted the token and redirected; the refusal is the
+      // CDN's (signature, zone limit). A new Mebius token cannot fix that,
+      // so it must not read as TOKEN_EXPIRED and send the app to renew it.
+      for (final status in [401, 403]) {
+        final sig = GatewaySignaling(
+          gateway: 'https://engine.example',
+          token: 'tok',
+          httpClient: RedirectingClient.cdn(
+            Uri.parse('https://zone.b-cdn.net/o/s/index.m3u8?token=x'),
+            status,
+          ),
+        );
+        await expectLater(
+          sig.ensureScaleReachable('s', 'https://engine.example/d/wide/s?token=tok'),
+          throwsA(isA<MebiusError>().having(
+              (e) => e.code, 'code', MebiusErrorCode.connectionFailed,),),
+          reason: '$status',
+        );
+      }
+    });
+
+    test("the gateway's own 401/403 is still an expired token", () async {
+      final sig = GatewaySignaling(
+        gateway: 'https://engine.example',
+        token: 'tok',
+        httpClient: RedirectingClient((url) => (url, 403)),
+      );
+      await expectLater(
+        sig.ensureScaleReachable('s', 'https://engine.example/d/wide/s?token=tok'),
+        throwsA(isA<MebiusError>()
+            .having((e) => e.code, 'code', MebiusErrorCode.tokenExpired)),
       );
     });
 
