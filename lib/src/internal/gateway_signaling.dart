@@ -248,9 +248,11 @@ class GatewaySignaling {
       },
     );
     final status = response.statusCode;
-    if (response case http.BaseResponseWithUrl(:final url)
+    // A client that does not report the final URL keeps the old answer
+    // (`tokenExpired`). IOClient (Android/iOS) and BrowserClient report it.
+    if (response case http.BaseResponseWithUrl(url: final landed)
         when (status == 401 || status == 403) &&
-            url.host != Uri.parse(_base).host) {
+            landed.host != Uri.parse(_base).host) {
       throw MebiusError(
         MebiusErrorCode.connectionFailed,
         'The CDN refused this route ($status).',
