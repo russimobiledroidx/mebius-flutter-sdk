@@ -40,7 +40,10 @@ class _Controller extends VideoPlayerController {
       httpClient: MockClient((_) async => http.Response('', 200)),
     ),
     pipeline: PlaybackPipeline.scale,
-  )..deliveries = const [MebiusDelivery(kind: 'wide', path: '/d/wide/s1')];
+  )..deliveries = const [
+      MebiusDelivery(kind: 'wide', path: '/d/wide/s1'),
+      MebiusDelivery(kind: 'local', path: '/live/s1/index.m3u8'),
+    ];
   final made = <_Controller>[];
   engine.createController = (url, hint) {
     final c = _Controller(engine, init);
@@ -52,7 +55,7 @@ class _Controller extends VideoPlayerController {
 
 void main() {
   test('an initialize that never completes: each player disposed once', () {
-    // wide, then the origin playlist: both hang. Before the bound the viewer
+    // wide, local, then the origin playlist: all hang. Before the bound the viewer
     // sat on "connecting" forever; after it, without an immediate dispose,
     // both native players kept fetching.
     fakeAsync((async) {
@@ -66,10 +69,10 @@ void main() {
           },
         ),
       );
-      async.elapse(kHlsInitializeTimeout * 2 + const Duration(seconds: 1));
+      async.elapse(kHlsInitializeTimeout * 3 + const Duration(seconds: 1));
       expect(error, isA<MebiusError>());
-      expect(t.made, hasLength(2));
-      expect(t.made.map((c) => c.disposes), [1, 1]);
+      expect(t.made, hasLength(3));
+      expect(t.made.map((c) => c.disposes), [1, 1, 1]);
       expect(t.engine.videoController, isNull);
     });
   });
@@ -77,7 +80,7 @@ void main() {
   test('a failed initialize is unpublished before it is disposed', () async {
     final t = _engine(() => Future<void>.error(StateError('no')));
     await expectLater(t.engine.start('s1'), throwsA(isA<MebiusError>()));
-    expect(t.made, hasLength(2));
+    expect(t.made, hasLength(3));
     for (final c in t.made) {
       expect(c.disposes, 1);
       expect(c.publishedAtDispose, isFalse);

@@ -229,8 +229,14 @@ class GatewaySignaling {
   }
 
   /// Verifies that the configured stream playlist is reachable for scale mode.
+  ///
+  /// A 401/403 that came from somewhere other than the gateway — the CDN the
+  /// gateway redirected to — is `connectionFailed`, not `tokenExpired`: the
+  /// gateway accepted the token, and a new one would not change the CDN's
+  /// answer. Reporting it as expiry sent apps to renew tokens in a loop
+  /// against a CDN that was down or over its limit.
   Future<void> ensureScaleReachable(String streamId, [String? url]) async {
-    final status = await _send(
+    final response = await _send(
       'GET',
       url ?? scalePlaylistUrl(streamId),
       // Only the status line matters. A live FLV route never ends its body,
@@ -238,9 +244,20 @@ class GatewaySignaling {
       // cancelling the body closes the connection after the headers.
       read: (response) async {
         unawaited(response.stream.listen(null, onError: (_) {}).cancel());
-        return response.statusCode;
+        return response;
       },
     );
+    final status = response.statusCode;
+    // A client that does not report the final URL keeps the old answer
+    // (`tokenExpired`). IOClient (Android/iOS) and BrowserClient report it.
+    if (response case http.BaseResponseWithUrl(url: final landed)
+        when (status == 401 || status == 403) &&
+            landed.host != Uri.parse(_base).host) {
+      throw MebiusError(
+        MebiusErrorCode.connectionFailed,
+        'The CDN refused this route ($status).',
+      );
+    }
     _throwForStatus(status);
   }
 

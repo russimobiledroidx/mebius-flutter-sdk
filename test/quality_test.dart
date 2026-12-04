@@ -306,6 +306,27 @@ void main() {
       expect(tuned.map((x) => x.flv), plain.map((x) => x.flv));
     });
 
+    test('CDN-only ladder (SportStream on Bunny): the wide rung, no origin',
+        () {
+      final wideOnly = MebiusDelivery.listFromJson([
+        {'kind': 'wide', 'path': '/d/wide/s1', 'renditions': _rungs('/d/wide/s1')},
+      ]);
+      expect(
+        _paths(buildCandidates(
+          PlaybackPipeline.scale,
+          wideOnly,
+          flv: true,
+          maxHeight: 540,
+          allowed: const ['540p', '480p'],
+        ),),
+        ['/d/wide/s1/540p'],
+      );
+      expect(
+        _paths(buildCandidates(PlaybackPipeline.scale, wideOnly)),
+        ['/d/wide/s1'],
+      );
+    });
+
     test('no ladder: quality settings change nothing', () {
       for (final flv in [true, false]) {
         final base = buildCandidates(PlaybackPipeline.scale, _plain, flv: flv);

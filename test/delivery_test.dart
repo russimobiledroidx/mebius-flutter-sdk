@@ -131,9 +131,10 @@ void main() {
     test('drops a delivery whose path is not resolvable', () {
       final c = buildCandidates(PlaybackPipeline.scale, const [
         MebiusDelivery(kind: 'wide', path: 'https://evil.example/x'),
+        MebiusDelivery(kind: 'local', path: '/live/s1/index.m3u8'),
       ]);
-      expect(c, hasLength(1)); // origin fallback only
-      expect(c.single.path, isNull);
+      // local, then the origin fallback.
+      expect(c.map((x) => x.path), ['/live/s1/index.m3u8', null]);
     });
 
     test('still yields a playable route with no deliveries at all', () {
@@ -144,8 +145,47 @@ void main() {
     test('skips an unknown kind rather than guessing', () {
       final c = buildCandidates(PlaybackPipeline.scale, const [
         MebiusDelivery(kind: 'quantum', path: '/d/quantum/s1'),
+        MebiusDelivery(kind: 'local', path: '/live/s1/index.m3u8'),
       ]);
-      expect(c, hasLength(1));
+      expect(c.map((x) => x.path), ['/live/s1/index.m3u8', null]);
+    });
+
+    test('a list without local gets no origin route (CDN-only tenant)', () {
+      // SportStream on Bunny: the gateway offers `wide` only and rejects the
+      // origin playlist for this tenant. Trying it anyway costs a request,
+      // and its 403 used to be the error the walk reported (TOKEN_EXPIRED),
+      // hiding why `wide` failed.
+      const wideOnly = [MebiusDelivery(kind: 'wide', path: '/d/wide/s_abc')];
+      for (final flv in [false, true]) {
+        expect(
+          buildCandidates(PlaybackPipeline.scale, wideOnly, flv: flv)
+              .map((x) => x.path),
+          ['/d/wide/s_abc'],
+          reason: 'flv: $flv',
+        );
+      }
+      final ll = buildCandidates(PlaybackPipeline.lowLatency, wideOnly);
+      expect(ll.map((x) => x.pipeline),
+          [PlaybackPipeline.lowLatency, PlaybackPipeline.scale],);
+      expect(ll.map((x) => x.path), [null, '/d/wide/s_abc']);
+    });
+
+    test('a list with local is unchanged: origin still last (Shortie)', () {
+      final ll = buildCandidates(PlaybackPipeline.lowLatency, _deliveries, flv: true);
+      expect(ll.map((x) => x.pipeline), [
+        PlaybackPipeline.lowLatency,
+        PlaybackPipeline.scale,
+        PlaybackPipeline.scale,
+        PlaybackPipeline.scale,
+        PlaybackPipeline.scale,
+      ]);
+      expect(ll.map((x) => x.path), [
+        null,
+        '/d/fast/s_abc',
+        '/d/wide/s_abc',
+        '/live/s_abc/index.m3u8',
+        null,
+      ]);
     });
   });
 
