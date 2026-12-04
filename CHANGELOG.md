@@ -1,3 +1,20 @@
+## 0.8.5
+
+- A delivery list without `local` no longer gets the origin playlist appended.
+  Such a list is a CDN-only tenant (SportStream on Bunny: `wide` only), and
+  the gateway refuses the origin for it. The player used to try it last
+  anyway, so a failed `wide` was reported as the origin's 403
+  (`TOKEN_EXPIRED`) instead of its own error. Lists that include `local`
+  (Shortie and every other tenant) and an empty list are unchanged: origin is
+  still the last route.
+- A 401/403 from the CDN the gateway redirected to (signature refused, zone
+  limit reached) is now `CONNECTION_FAILED`, not `TOKEN_EXPIRED`. The gateway
+  accepted the token, and a new one would not change the CDN's answer;
+  reporting it as expiry pointed apps at renewing tokens against a CDN that
+  was down. A lost route is reopened by the player's recovery backoff (1, 2,
+  4, 8, 16 s, then `ended`) and no token is requested. A 401/403 from the
+  gateway itself is still `TOKEN_EXPIRED`.
+
 ## 0.8.4
 
 - Broadcast audio is music-grade. The published Opus stream now asks for
