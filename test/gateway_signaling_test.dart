@@ -81,7 +81,7 @@ void main() {
       await expectLater(
         sig.ensureScaleReachable('s', 'https://engine.example/d/wide/s?token=tok'),
         throwsA(isA<MebiusError>()
-            .having((e) => e.code, 'code', MebiusErrorCode.tokenExpired)),
+            .having((e) => e.code, 'code', MebiusErrorCode.tokenExpired),),
       );
     });
 

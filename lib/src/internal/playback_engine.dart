@@ -287,9 +287,12 @@ bool get platformPlaysFlv =>
 /// Builds the ordered route list for a playback mode.
 ///
 /// The gateway's own ordering is preserved verbatim — it knows which routes are
-/// actually serving and what each costs to serve. The origin playlist is always
-/// appended last, both as a guaranteed fallback and because every byte of it is
-/// billed to us, unlike an edge route.
+/// actually serving and what each costs to serve. The origin playlist is
+/// appended last, both as a fallback and because every byte of it is billed to
+/// us, unlike an edge route — but only when the list offers `local` or is
+/// empty. A list without `local` is a CDN-only tenant whose origin the gateway
+/// refuses; trying it anyway only replaced the CDN route's error with the
+/// origin's 403 (TOKEN_EXPIRED).
 ///
 /// The buffered `fast` route (HTTP-FLV) is included only when [flv] is set —
 /// see [platformPlaysFlv]: on a player without an FLV demuxer it is a route
@@ -388,7 +391,9 @@ List<PlaybackCandidate> buildCandidates(
     out.add(deferredFlv);
   }
   // Origin playlist, addressed without a delivery path.
-  out.add(const PlaybackCandidate(PlaybackPipeline.scale));
+  if (deliveries.isEmpty || deliveries.any((d) => d.kind == 'local')) {
+    out.add(const PlaybackCandidate(PlaybackPipeline.scale));
+  }
   return out;
 }
 

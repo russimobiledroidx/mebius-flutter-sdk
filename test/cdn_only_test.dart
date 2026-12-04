@@ -74,7 +74,7 @@ void main() {
     await expectLater(
       engine.start('s'),
       throwsA(isA<MebiusError>()
-          .having((e) => e.code, 'code', MebiusErrorCode.connectionFailed)),
+          .having((e) => e.code, 'code', MebiusErrorCode.connectionFailed),),
     );
     expect(client.requested.map((u) => u.path), ['/d/wide/s']);
   });

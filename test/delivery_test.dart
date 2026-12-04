@@ -166,7 +166,7 @@ void main() {
       }
       final ll = buildCandidates(PlaybackPipeline.lowLatency, wideOnly);
       expect(ll.map((x) => x.pipeline),
-          [PlaybackPipeline.lowLatency, PlaybackPipeline.scale]);
+          [PlaybackPipeline.lowLatency, PlaybackPipeline.scale],);
       expect(ll.map((x) => x.path), [null, '/d/wide/s_abc']);
     });
 

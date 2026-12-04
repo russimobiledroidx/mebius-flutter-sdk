@@ -318,7 +318,7 @@ void main() {
           flv: true,
           maxHeight: 540,
           allowed: const ['540p', '480p'],
-        )),
+        ),),
         ['/d/wide/s1/540p'],
       );
       expect(
