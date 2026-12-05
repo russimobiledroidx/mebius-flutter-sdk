@@ -11,7 +11,7 @@
 // ignore_for_file: public_member_api_docs
 
 import 'dart:async';
-import 'dart:math' show min;
+import 'dart:math' show Random, min;
 
 import 'package:clock/clock.dart';
 import 'package:flutter/foundation.dart';
@@ -19,6 +19,7 @@ import 'package:flutter_webrtc/flutter_webrtc.dart';
 import 'package:mebius/src/internal/broadcast_engine.dart'
     show OpenPeerConnection, peerConfiguration;
 import 'package:mebius/src/internal/gateway_signaling.dart';
+import 'package:mebius/src/internal/signed_link.dart';
 import 'package:mebius/src/mebius_delivery.dart';
 import 'package:mebius/src/mebius_error.dart';
 import 'package:video_player/video_player.dart';
@@ -179,13 +180,18 @@ Future<bool> awaitFirstFrame({
 /// [path] is null for the WebRTC route, which is signaled rather than fetched
 /// and therefore never appears in the gateway's delivery list.
 class PlaybackCandidate {
-  const PlaybackCandidate(this.pipeline, [this.path, this.qualityId])
-      : flv = false;
+  const PlaybackCandidate(
+    this.pipeline, [
+    this.path,
+    this.qualityId,
+    this.rungPath,
+  ]) : flv = false;
 
   /// The `fast` route at [path], played as HTTP-FLV.
   const PlaybackCandidate.flv(this.path, [this.qualityId])
       : pipeline = PlaybackPipeline.scale,
-        flv = true;
+        flv = true,
+        rungPath = null;
 
   final PlaybackPipeline pipeline;
   final String? path;
@@ -197,7 +203,23 @@ class PlaybackCandidate {
   /// The buffered `fast` route: HTTP-FLV, one long-lived response rather than
   /// a playlist. Played as a progressive stream, never with an HLS hint.
   final bool flv;
+
+  /// For a master playlist the gateway serves itself: one of its rungs. The
+  /// master is never redirected, so where that rung lands is where the
+  /// platform player's rung requests go (see [platformKeepsRedirect]).
+  final String? rungPath;
 }
+
+/// Whether this platform's player keeps re-requesting the URL a playlist
+/// redirect ended on.
+///
+/// AVPlayer does (measured in WebKit for web 0.11.3), so on iOS a rung of a
+/// laddered master is stuck on the CDN link it was first sent to. ExoPlayer
+/// reloads each rung from its own URL in the master — back through the
+/// gateway, onto a fresh link every time — so on Android a master never
+/// needs refreshing; a route redirected straight to a link still does.
+bool get platformKeepsRedirect =>
+    !kIsWeb && defaultTargetPlatform == TargetPlatform.iOS;
 
 /// How far a scale route has got, for the stall detector.
 ///
@@ -376,6 +398,7 @@ List<PlaybackCandidate> buildCandidates(
                   ? _withQuery(d.path, rungs)
                   : d.path),
           rung?.id,
+          rung == null ? rungs.firstOrNull?.path : null,
         ),
       );
       if (deferredFlv != null) {
@@ -544,6 +567,20 @@ class PlaybackEngine {
   ForwardProgress _forward = ForwardProgress();
   Timer? _sampler;
 
+  /// The serving route is a path-signed CDN link (see signed_link.dart): how
+  /// to open it again, and the timer that does so before the link expires.
+  _Signed? _signed;
+  Timer? _refresh;
+  bool _refreshing = false;
+
+  /// Bumped each time a refresh replaces the serving player. `MebiusView`
+  /// listens, so the new picture shows without the app rebuilding anything.
+  final ValueNotifier<int> controllerSwaps = ValueNotifier<int>(0);
+
+  /// Jitter for the refresh time. Replaced in tests.
+  @visibleForTesting
+  double Function() random = Random().nextDouble;
+
   double _volume = 1;
 
   /// Builds the platform player for a scale route. Replaced in tests.
@@ -671,7 +708,13 @@ class PlaybackEngine {
       case PlaybackPipeline.lowLatency:
         await _startLowLatency(streamId, gen);
       case PlaybackPipeline.scale:
-        await _startScale(streamId, candidate.path, gen, flv: candidate.flv);
+        await _startScale(
+          streamId,
+          candidate.path,
+          gen,
+          flv: candidate.flv,
+          rungPath: candidate.rungPath,
+        );
     }
     final progress = HlsProgress();
     return awaitFirstFrame(
@@ -787,11 +830,13 @@ class PlaybackEngine {
     String? deliveryPath,
     int gen, {
     bool flv = false,
+    String? rungPath,
   }) async {
-    final url = deliveryPath == null
+    String routeUrl() => deliveryPath == null
         ? signaling.scalePlaylistUrl(streamId)
         : signaling.deliveryUrl(deliveryPath);
-    await signaling.ensureScaleReachable(streamId, url);
+    final url = routeUrl();
+    final landed = await signaling.ensureScaleReachable(streamId, url);
     if (gen != _gen) {
       throw _stopped;
     }
@@ -842,17 +887,166 @@ class PlaybackEngine {
     await controller.play();
     if (!flv && gen == _gen && _videoController == controller) {
       _sampleForward(controller);
+      unawaited(_track(streamId, routeUrl, rungPath, landed, controller, gen));
     }
   }
 
-  void _sampleForward(VideoPlayerController controller) {
+  /// Arms the refresh when the route that just opened is a path-signed link
+  /// (SportStream on Bunny). Anything else — Shortie's CDNetworks links, the
+  /// origin playlist, a gateway-served master on Android — gets nothing: no
+  /// timer, no request, no second player.
+  Future<void> _track(
+    String streamId,
+    String Function() routeUrl,
+    String? rungPath,
+    Uri? landed,
+    VideoPlayerController controller,
+    int gen,
+  ) async {
+    var probe = routeUrl;
+    var expires = signedLinkExpiry(landed);
+    if (expires == null && rungPath != null && platformKeepsRedirect) {
+      probe = () => signaling.deliveryUrl(rungPath);
+      try {
+        expires = signedLinkExpiry(
+          await signaling.ensureScaleReachable(streamId, probe()),
+        );
+      } on Object catch (_) {
+        // Playback is untouched; this route just is not refreshed.
+        return;
+      }
+    }
+    if (expires == null || gen != _gen || _videoController != controller) {
+      return;
+    }
+    _signed = _Signed(streamId, routeUrl, probe, expires);
+    _arm(signedLinkRefreshDelay(expires, clock.now(), random()), gen);
+  }
+
+  void _arm(Duration delay, int gen) {
+    _refresh?.cancel();
+    _refresh = Timer(delay, () => unawaited(_swap(gen)));
+  }
+
+  /// Replaces the serving player with one opened afresh through the gateway
+  /// (current token, so a fresh link). Make-before-break: the old player keeps
+  /// playing until the new one shows a frame, so the viewer sees the picture
+  /// jump to the new player's live position rather than a black screen.
+  ///
+  /// Why a second player rather than rewriting requests as web 0.11.3 does:
+  /// video_player exposes no hook into the platform player's requests
+  /// (ExoPlayer's data source, AVPlayer's resource loader).
+  Future<void> _swap(int gen) async {
+    final s = _signed;
+    final old = _videoController;
+    if (s == null || old == null || gen != _gen || _refreshing) {
+      return;
+    }
+    bool live() => gen == _gen && _videoController == old && _signed == s;
+    _refreshing = true;
+    final fresh = await _openFresh(s, live).whenComplete(() {
+      _refreshing = false;
+    });
+    if (!live()) {
+      if (fresh != null) {
+        unawaited(fresh.$1.dispose());
+      }
+      return;
+    }
+    if (fresh == null) {
+      // Try again while the link being replaced still works. Past that a
+      // refused reload is the stall detector's, as before.
+      if (clock.now().isBefore(s.expires)) {
+        _arm(kSignedLinkMinGap, gen);
+      }
+      return;
+    }
+    final (next, expires) = fresh;
+    _videoController = next;
+    s
+      ..expires = expires
+      ..errorRefreshed = false;
+    // Same counter: the stall detector must not read the new player's
+    // playhead starting over as a freeze.
+    _sampleForward(next, _forward);
+    controllerSwaps.value += 1;
+    _arm(signedLinkRefreshDelay(expires, clock.now(), random()), gen);
+    await next.setVolume(min(_volume, 1));
+    await old.dispose();
+  }
+
+  /// A new, silent player on [s] that has shown a frame, and when its link
+  /// expires. Null when that could not be had.
+  Future<(VideoPlayerController, DateTime)?> _openFresh(
+    _Signed s,
+    bool Function() live,
+  ) async {
+    VideoPlayerController? made;
+    try {
+      final expires = signedLinkExpiry(
+        await signaling.ensureScaleReachable(s.streamId, s.probe()),
+      );
+      if (expires == null || !live()) {
+        return null;
+      }
+      final next = made = createController(Uri.parse(s.url()), VideoFormat.hls);
+      await initializeWithin(
+        next.initialize,
+        next.dispose,
+        kHlsInitializeTimeout,
+      );
+      await next.setVolume(0);
+      await next.play();
+      final shown = await awaitFirstFrame(
+        current: live,
+        hls: true,
+        probe: () async => next.value.hasError
+            ? FrameProbe.failed
+            : await _rendering(next)
+                ? FrameProbe.frame
+                : FrameProbe.waiting,
+      );
+      if (shown) {
+        made = null;
+        return (next, expires);
+      }
+    } on Object catch (_) {
+      // Refused, unreachable, or the new player failed: no new player.
+    } finally {
+      if (made != null) {
+        unawaited(made.dispose());
+      }
+    }
+    return null;
+  }
+
+  /// The serving player failed — on a signed route most likely a reload the
+  /// CDN refused (403) because the timer was late (app suspended). Refresh at
+  /// once, once per link; if that fails too, recovery takes over.
+  void _refreshOnError() {
+    final s = _signed;
+    if (s == null || s.errorRefreshed) {
+      return;
+    }
+    s.errorRefreshed = true;
+    unawaited(_swap(_gen));
+  }
+
+  void _sampleForward(
+    VideoPlayerController controller, [
+    ForwardProgress? keep,
+  ]) {
     _sampler?.cancel();
-    final forward = _forward = ForwardProgress();
+    final forward = _forward = keep ?? ForwardProgress();
     var busy = false;
     _sampler = Timer.periodic(kPlayheadSampleInterval, (_) async {
       // Never asks a controller that is no longer serving; a slow answer is
       // not overlapped by the next tick.
       if (busy || _videoController != controller) {
+        return;
+      }
+      if (_signed != null && controller.value.hasError) {
+        _refreshOnError();
         return;
       }
       busy = true;
@@ -883,6 +1077,9 @@ class PlaybackEngine {
     _videoController = null;
     _sampler?.cancel();
     _sampler = null;
+    _refresh?.cancel();
+    _refresh = null;
+    _signed = null;
     if (resource != null) {
       await signaling.deleteResource(resource);
     }
@@ -970,6 +1167,12 @@ class PlaybackEngine {
       return {'bitrate': bitrate, 'fps': fps, 'buffered': 0, 'progress': progress};
     }
     final controller = _videoController;
+    if (controller != null && controller.value.hasError && _signed != null) {
+      // A signed route whose player failed and could not be refreshed: no
+      // progress, so the stall detector hands it to recovery. (Other routes
+      // keep 0.8.5's behaviour.)
+      return const {'progress': -1};
+    }
     if (controller != null && controller.value.isInitialized) {
       final flv = _flv;
       final position = await livePosition(controller);
@@ -991,4 +1194,24 @@ class PlaybackEngine {
     }
     return const {};
   }
+}
+
+/// A path-signed route being kept fresh.
+class _Signed {
+  _Signed(this.streamId, this.url, this.probe, this.expires);
+
+  final String streamId;
+
+  /// The route, with the current token: what a refresh opens.
+  final String Function() url;
+
+  /// Where to read the next link's expiry: the route itself, or one rung of
+  /// a gateway-served master.
+  final String Function() probe;
+
+  /// When the serving player's link stops working.
+  DateTime expires;
+
+  /// A player failure has already triggered a refresh on this link.
+  bool errorRefreshed = false;
 }
