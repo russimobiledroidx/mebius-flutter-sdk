@@ -235,7 +235,10 @@ class GatewaySignaling {
   /// gateway accepted the token, and a new one would not change the CDN's
   /// answer. Reporting it as expiry sent apps to renew tokens in a loop
   /// against a CDN that was down or over its limit.
-  Future<void> ensureScaleReachable(String streamId, [String? url]) async {
+  ///
+  /// Returns where the route landed after redirects (a path-signed CDN link
+  /// is refreshed from it), or null when the client does not report it.
+  Future<Uri?> ensureScaleReachable(String streamId, [String? url]) async {
     final response = await _send(
       'GET',
       url ?? scalePlaylistUrl(streamId),
@@ -259,6 +262,10 @@ class GatewaySignaling {
       );
     }
     _throwForStatus(status);
+    return switch (response) {
+      http.BaseResponseWithUrl(:final url) => url,
+      _ => null,
+    };
   }
 
   String _resolve(String location) {

@@ -1,3 +1,35 @@
+## 0.8.6
+
+- Short-lived CDN links no longer cut playback. SportStream's Bunny links are
+  signed in the path (`/bcdn_token=…&expires=…/o/{stream}/…`), and the platform
+  player keeps re-requesting the playlist it was redirected to, so a route
+  died with a 403 once `expires` passed. The app TTL had to stay long (2 h)
+  for that reason; it can now match web (5 min).
+  - When a scale route lands on such a link, a second player is opened through
+    the gateway (current token, fresh link) 60 s plus 0-30 s of jitter before
+    `expires` (less for a link under 2 min, never sooner than 15 s), silent,
+    and takes over once it shows a frame. The old one is then released. No
+    `buffering`/`playing` events, no stall, no recovery; the picture jumps to
+    the new player's live position. `MebiusView` follows on its own.
+  - video_player has no hook into the platform player's requests (ExoPlayer
+    data source, AVPlayer resource loader), so the web SDK's in-place request
+    rewrite (0.11.3) is not possible here; the player swap is the same on
+    Android and iOS.
+  - A player that fails on such a link (a reload refused because the refresh
+    was late, e.g. app suspended) refreshes at once, once per link. If that
+    fails too, the route reads as stalled and the usual recovery reopens it.
+  - A failed refresh is retried 15 s later while the old link still works.
+  - Laddered master: the gateway serves it and each rung 302s to its own
+    link. ExoPlayer reloads each rung through the gateway, so Android needs
+    nothing. AVPlayer keeps the redirected rung link, so on iOS one rung is
+    probed after open (one extra request) and the master is reopened before
+    that link expires.
+- Everything else is unchanged: CDNetworks (Shortie, `wsSecret` in the query),
+  FLV, the origin playlist and the real-time route get no timer, no extra
+  request and no second player. The one exception is a laddered master on
+  iOS, which gets the single rung probe above and nothing else.
+- `ensureScaleReachable` (internal) returns where the route landed.
+
 ## 0.8.5
 
 - A delivery list without `local` no longer gets the origin playlist appended.

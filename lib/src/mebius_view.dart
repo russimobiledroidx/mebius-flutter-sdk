@@ -56,6 +56,10 @@ class _MebiusViewState extends State<MebiusView> {
   RTCVideoRenderer? _renderer;
   VideoPlayerController? _videoController;
 
+  /// The player's engine announces when it replaced its platform player
+  /// (a short-lived CDN link refreshed); the view follows on its own.
+  Listenable? _swaps;
+
   @override
   void initState() {
     super.initState();
@@ -82,6 +86,8 @@ class _MebiusViewState extends State<MebiusView> {
       await renderer.initialize();
       _renderer = renderer;
     }
+    _swaps = widget.player?.engine.controllerSwaps
+      ?..addListener(_refreshSources);
     _refreshSources();
     if (mounted) {
       setState(() {});
@@ -106,6 +112,8 @@ class _MebiusViewState extends State<MebiusView> {
   }
 
   void _detach() {
+    _swaps?.removeListener(_refreshSources);
+    _swaps = null;
     _renderer?.srcObject = null;
     final renderer = _renderer;
     if (renderer != null) {
