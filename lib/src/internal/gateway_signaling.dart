@@ -22,8 +22,11 @@
 // ignore_for_file: public_member_api_docs
 
 import 'dart:async';
+import 'dart:convert' show utf8;
+import 'dart:typed_data' show BytesBuilder;
 
 import 'package:http/http.dart' as http;
+import 'package:mebius/src/internal/recovery.dart' show targetDurationOf;
 import 'package:mebius/src/mebius_error.dart';
 
 /// Result of a successful SDP exchange with the gateway.
@@ -44,6 +47,10 @@ class SdpExchangeResult {
 /// viewer on "connecting" forever: no error, so no next route. 15 s is well
 /// past a cold edge's slowest observed answer (~6 s).
 const Duration kGatewayRequestTimeout = Duration(seconds: 15);
+
+/// How long the open waits for an HLS playlist's body to read its target
+/// duration; without it the route gets the longer stall timeout.
+const Duration kPlaylistReadTimeout = Duration(seconds: 2);
 
 /// Upper bound on the best-effort DELETE that ends a session.
 const Duration kDeleteTimeout = Duration(seconds: 3);
@@ -238,15 +245,30 @@ class GatewaySignaling {
   ///
   /// Returns where the route landed after redirects (a path-signed CDN link
   /// is refreshed from it), or null when the client does not report it.
-  Future<Uri?> ensureScaleReachable(String streamId, [String? url]) async {
+  ///
+  /// With [onTargetDuration] (an HLS route), the start of the playlist is
+  /// read and its `#EXT-X-TARGETDURATION` reported, when it names one.
+  Future<Uri?> ensureScaleReachable(
+    String streamId, [
+    String? url,
+    void Function(Duration targetDuration)? onTargetDuration,
+  ]) async {
     final response = await _send(
       'GET',
       url ?? scalePlaylistUrl(streamId),
-      // Only the status line matters. A live FLV route never ends its body,
-      // so reading it (as a plain GET does) would hang the probe forever;
-      // cancelling the body closes the connection after the headers.
+      // Otherwise only the status line matters. A live FLV route never ends
+      // its body, so reading it (as a plain GET does) would hang the probe
+      // forever; cancelling the body closes the connection after the headers.
       read: (response) async {
-        unawaited(response.stream.listen(null, onError: (_) {}).cancel());
+        final ok = response.statusCode >= 200 && response.statusCode < 300;
+        if (onTargetDuration != null && ok) {
+          final target = targetDurationOf(await _playlistHead(response.stream));
+          if (target != null) {
+            onTargetDuration(target);
+          }
+        } else {
+          unawaited(response.stream.listen(null, onError: (_) {}).cancel());
+        }
         return response;
       },
     );
@@ -266,6 +288,35 @@ class GatewaySignaling {
       http.BaseResponseWithUrl(:final url) => url,
       _ => null,
     };
+  }
+
+  /// Up to the first 64 KiB of [body], or what arrived in
+  /// [kPlaylistReadTimeout]: the target duration is in the header. Never
+  /// fails; a body that cannot be read is empty.
+  Future<String> _playlistHead(Stream<List<int>> body) {
+    final bytes = BytesBuilder(copy: false);
+    final done = Completer<String>();
+    late final StreamSubscription<List<int>> sub;
+    void finish() {
+      if (!done.isCompleted) {
+        unawaited(sub.cancel());
+        done.complete(utf8.decode(bytes.takeBytes(), allowMalformed: true));
+      }
+    }
+
+    sub = body.listen(
+      (chunk) {
+        bytes.add(chunk);
+        if (bytes.length >= 65536) {
+          finish();
+        }
+      },
+      onError: (Object _) => finish(),
+      onDone: finish,
+      cancelOnError: true,
+    );
+    final timer = Timer(kPlaylistReadTimeout, finish);
+    return done.future.whenComplete(timer.cancel);
   }
 
   String _resolve(String location) {

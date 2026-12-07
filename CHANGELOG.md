@@ -5,25 +5,46 @@
   added to the delay for good; on a shaky network an iPhone viewer (HLS) ended
   up half a minute behind. The player now measures how far the buffered end is
   ahead of the playhead and, once that is more than `kHlsCatchUpDrift` (3 s)
-  / `kFlvCatchUpDrift` (2 s) beyond where the route settled after opening,
-  moves the playhead forward by the difference.
+  / `kFlvCatchUpDrift` (2 s) beyond where the route settled after opening
+  (the baseline), moves the playhead forward by the difference.
   - Relative to where the platform player settled, not a fixed distance: it
     picks about three segments itself, and a 2 s-GOP app host and an 8 s-GOP
     OBS host differ by 18 s there. Skipping closer would make it stall again.
+  - The baseline never goes below `kHlsBaselineFloor` (6 s) /
+    `kFlvBaselineFloor` (1 s). The buffer drains during an outage before the
+    picture stalls, and a slow link refills it slowly afterwards; readings
+    from either used to become the baseline (0-3 s on a 2 s-segment stream),
+    and every later skip then landed that close to the edge and stalled
+    again. A stall before the baseline is set restarts the warm-up, and the
+    baseline is the second-lowest reading of its window, so one stale poll
+    (Android's HLS fallback reads the buffer once a second, against a window
+    that slides a segment at a time) cannot pull it a segment low.
   - HLS seeks inside what is already buffered (the picture jumps, nothing is
     fetched). A live FLV response cannot be seeked, so ExoPlayer reloads it
-    from the CDN's newest keyframe (about half a second of frozen picture).
+    from the CDN's newest keyframe (about 1-1.5 s of frozen picture). On a
+    long-GOP stream (OBS, 5-8 s) that keyframe can be older than the drift,
+    so each reload is checked: if the delay did not drop by at least
+    `kFlvReloadGain` (1 s), the cooldown doubles, up to
+    `kCatchUpCooldownMax` (5 min). A reload that paid resets it.
   - At most once per `kCatchUpCooldown` (20 s); never before the route has
-    settled (~30 s after an open); never on a VOD (a stream with a real duration) or the real-time
-    route. A stall right after a catch-up moves the target back by the
-    threshold, so it cannot loop.
+    settled (~18 s after an open); never on a VOD (a stream with a real
+    duration) or the real-time route. A stall right after a catch-up moves the
+    baseline back by the threshold, so it cannot loop.
+  - Measured afresh whenever the picture's source changes, including a
+    short-lived CDN link refresh replacing the platform player.
   - The seek goes through the platform interface: `VideoPlayerController.seekTo`
     clamps to the ~1 ms duration of a live stream and would send the playhead
-    to the start of the window. `video_player_platform_interface` is now a
-    direct dependency (it already was a transitive one).
-- A route that delivers nothing is reopened after 6 s instead of 10 s
-  (`kStallRecoveryTimeout`). Shorter freezes are left to the platform player,
-  and the delay they add is taken back as above.
+    to the start of the window. `video_player_platform_interface` (`^6.9.0`)
+    is now a direct dependency (it already was a transitive one).
+- A route that delivers nothing is reopened sooner. The real-time route and
+  HTTP-FLV: 6 s instead of 10 s (`kStallRecoveryTimeout`). Live HLS: 1.5
+  target durations, at least 6 s, read from the playlist's
+  `#EXT-X-TARGETDURATION` when the open probe gets a media playlist; 10 s
+  (`kHlsStallTimeoutUnknown`) when it names none (a multivariant playlist).
+  6 s flat was shorter than one 5-8 s segment takes on a slow link, and the
+  reopen started three segments behind again: a teardown loop. Shorter
+  freezes are left to the platform player, and the delay they add is taken
+  back as above.
 - `MebiusView` shows the route that is actually serving. It chose its surface
   from the player's mode, so a real-time player (`createMonitor`, the PK
   opponent tile) that fell back to the CDN (no seat at the handshake, WHEP
@@ -32,7 +53,8 @@
   serving, the WebRTC one only while the real-time stream is. The view also
   follows a route opening, recovery and fallback on its own (the engine's
   `controllerSwaps` now also fires when a route's picture is ready), and never
-  renders a released platform player.
+  renders a released platform player. A WebRTC renderer that fails to
+  initialize is tried again on the next build instead of never.
 
 ## 0.8.6
 

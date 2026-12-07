@@ -17,7 +17,41 @@ import 'dart:math' show max;
 /// ticks: a route that delivers nothing for that long is reopened (at the
 /// live edge); a shorter freeze is left to the player, and the delay it adds
 /// is taken back by [LiveEdgeTracker].
+///
+/// That is the real-time route and HTTP-FLV. A live HLS route waits longer
+/// (see [stallTimeoutFor]).
 const Duration kStallRecoveryTimeout = Duration(seconds: 6);
+
+/// The HLS stall timeout when the playlist's target duration is unknown (a
+/// multivariant playlist names none).
+const Duration kHlsStallTimeoutUnknown = Duration(seconds: 10);
+
+/// How long a route may stand still before it is reopened.
+///
+/// HLS: 1.5 target durations, at least [kStallRecoveryTimeout]. On a slow
+/// link one 5-8 s segment (an OBS stream) can take longer than 6 s to
+/// arrive while the route is alive, and reopening it starts three segments
+/// behind again: a teardown loop. Everything else: [kStallRecoveryTimeout].
+Duration stallTimeoutFor({required bool hls, Duration? targetDuration}) {
+  if (!hls) {
+    return kStallRecoveryTimeout;
+  }
+  if (targetDuration == null) {
+    return kHlsStallTimeoutUnknown;
+  }
+  final scaled = targetDuration * 1.5;
+  return scaled > kStallRecoveryTimeout ? scaled : kStallRecoveryTimeout;
+}
+
+final RegExp _targetDuration = RegExp(r'#EXT-X-TARGETDURATION:\s*(\d+)');
+
+/// The `#EXT-X-TARGETDURATION` of a media playlist; null for anything else.
+Duration? targetDurationOf(String playlist) {
+  final seconds = int.tryParse(
+    _targetDuration.firstMatch(playlist)?.group(1) ?? '',
+  );
+  return seconds == null || seconds <= 0 ? null : Duration(seconds: seconds);
+}
 
 /// How many times a lost route is reopened before the session is declared over.
 ///
@@ -73,8 +107,9 @@ class RecoveryPolicy {
 class StallDetector {
   StallDetector({this.threshold = kStallRecoveryTimeout});
 
-  /// How long without progress counts as a stall.
-  final Duration threshold;
+  /// How long without progress counts as a stall. Set per route by the
+  /// player ([stallTimeoutFor]).
+  Duration threshold;
 
   int _last = -1;
   Duration _still = Duration.zero;
@@ -118,13 +153,32 @@ class StallDetector {
 const Duration kHlsCatchUpDrift = Duration(seconds: 3);
 
 /// The same for HTTP-FLV. ExoPlayer cannot seek a live FLV response, so the
-/// "seek" reloads it: one request, the CDN's newest keyframe, about half a
-/// second of frozen picture. Worth it from 2 s: FLV is the low-delay route.
+/// "seek" reloads it: one request, the CDN's newest keyframe, about 1-1.5 s
+/// of frozen picture. Worth it from 2 s on a short-GOP stream: FLV is the
+/// low-delay route. On a long-GOP one the newest keyframe can be older than
+/// the drift, so a reload is checked afterwards (see [LiveEdgeTracker]).
 const Duration kFlvCatchUpDrift = Duration(seconds: 2);
+
+/// Least buffer the tracker settles for on HLS. The buffer drains during an
+/// outage before the picture stalls, and a slow link refills it slowly
+/// afterwards: readings from either can be near zero, and a skip back to
+/// them stalls again at once. About three 2 s segments, AVPlayer's own
+/// hold-back for them.
+const Duration kHlsBaselineFloor = Duration(seconds: 6);
+
+/// The same for HTTP-FLV, which plays a second or two behind what arrived.
+const Duration kFlvBaselineFloor = Duration(seconds: 1);
 
 /// Least time between two catch-ups, so a network that keeps dropping is not
 /// answered with a jump every few seconds.
 const Duration kCatchUpCooldown = Duration(seconds: 20);
+
+/// Ceiling on the FLV cooldown, which doubles after each reload that did not
+/// cut the delay (a long-GOP stream).
+const Duration kCatchUpCooldownMax = Duration(minutes: 5);
+
+/// What an FLV reload must take off the delay to count as worth it.
+const Duration kFlvReloadGain = Duration(seconds: 1);
 
 /// Time after a (re)open before the buffer is measured: the platform player
 /// is still filling it up to its own hold-back.
@@ -150,9 +204,18 @@ const int kCatchUpWindow = 5;
 ///
 /// Lows over a window, never single readings: the buffer is a sawtooth that
 /// rises by one segment each time one arrives. A stall restarts the window
-/// (the low then is the buffer running dry, not the stream). A stall soon
-/// after a skip means the skip went too close: the baseline moves back by the
-/// threshold.
+/// (the low then is the buffer running dry, not the stream), and before the
+/// baseline is set it restarts the warm-up too. The baseline is the
+/// second-lowest reading of its window (one stale poll, a segment low, is
+/// ignored) and never below [kHlsBaselineFloor] / [kFlvBaselineFloor]. A
+/// stall soon after a skip means the skip went too close: the baseline
+/// moves back by the threshold.
+///
+/// FLV: a skip is a reload from the CDN's newest keyframe, which on a
+/// long-GOP stream can be older than the drift. The player calls
+/// [reloaded]; if the new baseline is not at least [kFlvReloadGain] below
+/// where the drift was, the reload did not pay and the cooldown doubles (up
+/// to [kCatchUpCooldownMax]). A reload that paid resets it.
 ///
 /// ponytail: no playback-rate catch-up. video_player's speed setter works on
 /// both platforms, but a rate above 1 on AVPlayer live HLS is not reliable
@@ -170,20 +233,25 @@ class LiveEdgeTracker {
   bool _skipped = false;
   Duration? _baseline;
   final List<Duration> _window = <Duration>[];
+  Duration _cooldown = kCatchUpCooldown;
+  Duration _skipFrom = Duration.zero;
+  Duration? _verify;
 
   /// Buffer ahead of the playhead once the player settled; null until then.
   Duration? get baseline => _baseline;
 
   /// Feeds one reading: the route's [progress] counter (as the stall detector
   /// gets it) and the buffer [ahead] of the playhead, null when there is none
-  /// to read (VOD, the real-time route, an unreadable playhead).
+  /// to read (VOD, the real-time route, an unreadable playhead). [flv] when
+  /// the route is HTTP-FLV.
   ///
   /// Returns how far to move the playhead forward, or null.
   Duration? tick({
     required int progress,
     required Duration? ahead,
-    required Duration threshold,
+    bool flv = false,
   }) {
+    final threshold = flv ? kFlvCatchUpDrift : kHlsCatchUpDrift;
     _age += interval;
     _sinceSkip += interval;
     final moved = progress > _last;
@@ -191,6 +259,10 @@ class LiveEdgeTracker {
     final baseline = _baseline;
     if (!moved) {
       _window.clear();
+      if (baseline == null) {
+        // Still settling: what follows is a refill, not where it settles.
+        _age = Duration.zero;
+      }
       if (_skipped && baseline != null && _sinceSkip <= kCatchUpCooldown) {
         _baseline = baseline + threshold;
       }
@@ -204,20 +276,44 @@ class LiveEdgeTracker {
     if (_window.length < kCatchUpWindow) {
       return null;
     }
-    final low = _window.reduce((a, b) => a < b ? a : b);
+    final sorted = [..._window]..sort();
+    final low = sorted.first;
     _window.removeAt(0);
     if (baseline == null) {
-      _baseline = low;
+      final floor = flv ? kFlvBaselineFloor : kHlsBaselineFloor;
+      final settled = _baseline = sorted[1] > floor ? sorted[1] : floor;
+      final from = _verify;
+      if (from != null) {
+        _verify = null;
+        final doubled = _cooldown * 2;
+        _cooldown = from - settled >= kFlvReloadGain
+            ? kCatchUpCooldown
+            : doubled < kCatchUpCooldownMax
+                ? doubled
+                : kCatchUpCooldownMax;
+      }
       return null;
     }
     final skip = low - baseline;
-    if (skip <= threshold || _sinceSkip < kCatchUpCooldown) {
+    if (skip <= threshold || _sinceSkip < _cooldown) {
       return null;
     }
     _window.clear();
     _sinceSkip = Duration.zero;
     _skipped = true;
+    _skipFrom = low;
     return skip;
+  }
+
+  /// The FLV response was reloaded for a skip: its playhead and buffered end
+  /// start over, so measure afresh, and check the reload cut the delay.
+  void reloaded() {
+    _last = -1;
+    _age = Duration.zero;
+    _skipped = false;
+    _baseline = null;
+    _window.clear();
+    _verify = _skipFrom;
   }
 
   /// Forgets everything. Called whenever a route is (re)opened.
@@ -228,5 +324,7 @@ class LiveEdgeTracker {
     _skipped = false;
     _baseline = null;
     _window.clear();
+    _cooldown = kCatchUpCooldown;
+    _verify = null;
   }
 }

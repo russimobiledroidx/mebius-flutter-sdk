@@ -257,6 +257,30 @@ void main() {
     );
   });
 
+  // The tracker's baseline is where the OLD player settled; the new one opens
+  // at its own distance from the edge. Kept, a swap read as drift (a jump)
+  // or hid a real one.
+  test('Bunny: a refresh starts the live-edge measurement over', () {
+    _play(
+      _wide,
+      (url) => (_bunny('s'), 200),
+      watch: const Duration(minutes: 4),
+      during: {
+        const Duration(seconds: 100): (r) {
+          final edge = r.player.liveEdge;
+          for (var i = 1; i <= 10; i++) {
+            edge.tick(progress: 1 << 40 + i, ahead: const Duration(seconds: 8));
+          }
+          expect(edge.baseline, isNotNull);
+        },
+      },
+      expectations: (r, _) {
+        expect(r.platform.opened, 2);
+        expect(r.player.liveEdge.baseline, isNull);
+      },
+    );
+  });
+
   test('Bunny: a player that fails (a refused reload) refreshes at once, once',
       () {
     _play(

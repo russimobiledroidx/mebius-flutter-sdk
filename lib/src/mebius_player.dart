@@ -55,6 +55,9 @@ class MebiusPlayer {
                   : PlaybackPipeline.scale,
             ) {
     _engine.deliveries = deliveries;
+    // A new picture source (an open, or a refresh replacing the platform
+    // player) settles at its own distance from the edge: measure it afresh.
+    _engine.controllerSwaps.addListener(_edge.reset);
   }
 
   /// The playback mode this player was created with.
@@ -75,6 +78,10 @@ class MebiusPlayer {
   final RecoveryPolicy _recovery = RecoveryPolicy();
   final StallDetector _stall = StallDetector();
   final LiveEdgeTracker _edge = LiveEdgeTracker();
+
+  /// The live-edge tracker, for tests.
+  @visibleForTesting
+  LiveEdgeTracker get liveEdge => _edge;
   bool _recovering = false;
 
   /// An open outside recovery is in flight: the first [play], or a reopen for
@@ -352,6 +359,7 @@ class MebiusPlayer {
         ),
       );
       final progress = (s['progress'] ?? -1).toInt();
+      _stall.threshold = _engine.stallTimeout;
       if (_stall.tick(progress, _tick)) {
         await _recover();
         return;
@@ -361,7 +369,7 @@ class MebiusPlayer {
       final skip = _edge.tick(
         progress: progress,
         ahead: ahead == null ? null : Duration(milliseconds: ahead.toInt()),
-        threshold: flv ? kFlvCatchUpDrift : kHlsCatchUpDrift,
+        flv: flv,
       );
       if (skip != null && !_recovering && !_opening) {
         await _engine.skipAhead(skip);
@@ -369,7 +377,7 @@ class MebiusPlayer {
           // The FLV response was reloaded: its buffered end (the stall
           // detector's progress) and playhead start over.
           _stall.reset();
-          _edge.reset();
+          _edge.reloaded();
         }
       }
     });

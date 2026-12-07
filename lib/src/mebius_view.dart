@@ -120,7 +120,15 @@ class _MebiusViewState extends State<MebiusView> {
     _rendererPending = true;
     final swaps = _swaps;
     final renderer = RTCVideoRenderer();
-    await renderer.initialize();
+    try {
+      await renderer.initialize();
+    } on Object catch (_) {
+      // No texture this time. Not pending any more, so the next build
+      // (or source change) tries again.
+      _rendererPending = false;
+      unawaited(renderer.dispose().catchError((Object _) {}));
+      return;
+    }
     _rendererPending = false;
     // Detached or rebound meanwhile: not this binding's renderer any more.
     if (!mounted || _renderer != null || _swaps != swaps) {

@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:clock/clock.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
@@ -112,5 +113,64 @@ void main() {
 
     await player.dispose();
     await tester.pump(const Duration(seconds: 30));
+  });
+  // A renderer that failed to initialize left the view waiting for it for
+  // good: no picture, and no second attempt.
+  testWidgets('a renderer that fails to initialize is tried again',
+      (tester) async {
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    var creates = 0;
+    messenger
+      ..setMockMethodCallHandler(
+        const MethodChannel('FlutterWebRTC.Method'),
+        (call) async {
+          if (call.method == 'createVideoRenderer') {
+            creates += 1;
+            if (creates == 1) {
+              throw PlatformException(code: 'busy');
+            }
+            return {'textureId': 7};
+          }
+          return null;
+        },
+      )
+      ..setMockMethodCallHandler(
+        const MethodChannel('FlutterWebRTC/Texture7'),
+        (_) async => null,
+      );
+    addTearDown(() {
+      messenger
+        ..setMockMethodCallHandler(
+          const MethodChannel('FlutterWebRTC.Method'),
+          null,
+        )
+        ..setMockMethodCallHandler(
+          const MethodChannel('FlutterWebRTC/Texture7'),
+          null,
+        );
+    });
+    final broadcaster = MebiusBroadcaster.internal(
+      signaling: GatewaySignaling(
+        gateway: 'https://engine.example',
+        token: 'tok',
+        httpClient: RedirectingClient((url) => (url, 200)),
+      ),
+      video: true,
+      audio: false,
+    );
+    await tester.pumpWidget(MebiusView(broadcaster: broadcaster));
+    await tester.pump();
+    expect(creates, 1);
+    expect(find.byType(RTCVideoView), findsNothing);
+
+    // The next build (the app rebuilding the view) tries again.
+    await tester
+        .pumpWidget(MebiusView(broadcaster: broadcaster, mirror: false));
+    await tester.pump();
+    expect(creates, 2);
+    expect(find.byType(RTCVideoView), findsOneWidget);
+
+    await tester.pumpWidget(const SizedBox());
   });
 }

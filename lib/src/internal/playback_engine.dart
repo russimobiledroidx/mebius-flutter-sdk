@@ -19,6 +19,7 @@ import 'package:flutter_webrtc/flutter_webrtc.dart';
 import 'package:mebius/src/internal/broadcast_engine.dart'
     show OpenPeerConnection, peerConfiguration;
 import 'package:mebius/src/internal/gateway_signaling.dart';
+import 'package:mebius/src/internal/recovery.dart' show stallTimeoutFor;
 import 'package:mebius/src/internal/signed_link.dart';
 import 'package:mebius/src/mebius_delivery.dart';
 import 'package:mebius/src/mebius_error.dart';
@@ -569,6 +570,16 @@ class PlaybackEngine {
   /// The serving scale route is the buffered `fast` route (HTTP-FLV).
   bool _flv = false;
 
+  /// The serving HLS route's `#EXT-X-TARGETDURATION`, when its playlist
+  /// named one.
+  Duration? _targetDuration;
+
+  /// How long the serving route may stand still before it is reopened.
+  Duration get stallTimeout => stallTimeoutFor(
+        hls: _videoController != null && !_flv,
+        targetDuration: _targetDuration,
+      );
+
   /// Forward movement of the serving HLS route's playhead, and the timer that
   /// samples it. Both belong to one controller and go with it in [_release].
   ForwardProgress _forward = ForwardProgress();
@@ -846,7 +857,12 @@ class PlaybackEngine {
         ? signaling.scalePlaylistUrl(streamId)
         : signaling.deliveryUrl(deliveryPath);
     final url = routeUrl();
-    final landed = await signaling.ensureScaleReachable(streamId, url);
+    _targetDuration = null;
+    final landed = await signaling.ensureScaleReachable(
+      streamId,
+      url,
+      flv ? null : (target) => _targetDuration = target,
+    );
     if (gen != _gen) {
       throw _stopped;
     }
