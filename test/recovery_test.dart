@@ -26,7 +26,7 @@ void main() {
       final d = StallDetector();
       expect(d.tick(100, const Duration(seconds: 2)), isFalse);
       // Frozen: the counter stops moving, which is all a dead route looks like.
-      for (var i = 0; i < 4; i++) {
+      for (var i = 0; i < 2; i++) {
         expect(d.tick(100, const Duration(seconds: 2)), isFalse,
             reason: 'still inside the budget',);
       }

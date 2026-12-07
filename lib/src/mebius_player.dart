@@ -74,6 +74,7 @@ class MebiusPlayer {
   String? _streamId;
   final RecoveryPolicy _recovery = RecoveryPolicy();
   final StallDetector _stall = StallDetector();
+  final LiveEdgeTracker _edge = LiveEdgeTracker();
   bool _recovering = false;
 
   /// An open outside recovery is in flight: the first [play], or a reopen for
@@ -194,6 +195,7 @@ class MebiusPlayer {
     _streamId = streamId;
     _recovery.reset();
     _stall.reset();
+    _edge.reset();
     _opening = true;
     final session = _session;
     try {
@@ -259,6 +261,7 @@ class MebiusPlayer {
     }
     _opening = false;
     _stall.reset();
+    _edge.reset();
     _emit(const MebiusPlayerEvent(MebiusPlayerEventType.playing));
     await _settled();
   }
@@ -348,8 +351,26 @@ class MebiusPlayer {
           ),
         ),
       );
-      if (_stall.tick((s['progress'] ?? -1).toInt(), _tick)) {
+      final progress = (s['progress'] ?? -1).toInt();
+      if (_stall.tick(progress, _tick)) {
         await _recover();
+        return;
+      }
+      final ahead = s['ahead'];
+      final flv = s['flv'] == 1;
+      final skip = _edge.tick(
+        progress: progress,
+        ahead: ahead == null ? null : Duration(milliseconds: ahead.toInt()),
+        threshold: flv ? kFlvCatchUpDrift : kHlsCatchUpDrift,
+      );
+      if (skip != null && !_recovering && !_opening) {
+        await _engine.skipAhead(skip);
+        if (flv) {
+          // The FLV response was reloaded: its buffered end (the stall
+          // detector's progress) and playhead start over.
+          _stall.reset();
+          _edge.reset();
+        }
       }
     });
   }
@@ -403,6 +424,7 @@ class MebiusPlayer {
         // attempts by the afternoon.
         _recovery.reset();
         _stall.reset();
+        _edge.reset();
         _emit(const MebiusPlayerEvent(MebiusPlayerEventType.playing));
         recovered = true;
         break;

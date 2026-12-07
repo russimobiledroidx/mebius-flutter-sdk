@@ -1,3 +1,39 @@
+## 0.8.7
+
+- The delay of a live CDN route no longer grows. AVPlayer and ExoPlayer resume
+  a stalled live stream where it froze and play on at 1x, so every stall was
+  added to the delay for good; on a shaky network an iPhone viewer (HLS) ended
+  up half a minute behind. The player now measures how far the buffered end is
+  ahead of the playhead and, once that is more than `kHlsCatchUpDrift` (3 s)
+  / `kFlvCatchUpDrift` (2 s) beyond where the route settled after opening,
+  moves the playhead forward by the difference.
+  - Relative to where the platform player settled, not a fixed distance: it
+    picks about three segments itself, and a 2 s-GOP app host and an 8 s-GOP
+    OBS host differ by 18 s there. Skipping closer would make it stall again.
+  - HLS seeks inside what is already buffered (the picture jumps, nothing is
+    fetched). A live FLV response cannot be seeked, so ExoPlayer reloads it
+    from the CDN's newest keyframe (about half a second of frozen picture).
+  - At most once per `kCatchUpCooldown` (20 s); never before the route has
+    settled (~30 s after an open); never on a VOD (a stream with a real duration) or the real-time
+    route. A stall right after a catch-up moves the target back by the
+    threshold, so it cannot loop.
+  - The seek goes through the platform interface: `VideoPlayerController.seekTo`
+    clamps to the ~1 ms duration of a live stream and would send the playhead
+    to the start of the window. `video_player_platform_interface` is now a
+    direct dependency (it already was a transitive one).
+- A route that delivers nothing is reopened after 6 s instead of 10 s
+  (`kStallRecoveryTimeout`). Shorter freezes are left to the platform player,
+  and the delay they add is taken back as above.
+- `MebiusView` shows the route that is actually serving. It chose its surface
+  from the player's mode, so a real-time player (`createMonitor`, the PK
+  opponent tile) that fell back to the CDN (no seat at the handshake, WHEP
+  refused, no frames in 8 s) showed a WebRTC surface with no stream: a black
+  picture with sound. The platform player's picture now shows whenever one is
+  serving, the WebRTC one only while the real-time stream is. The view also
+  follows a route opening, recovery and fallback on its own (the engine's
+  `controllerSwaps` now also fires when a route's picture is ready), and never
+  renders a released platform player.
+
 ## 0.8.6
 
 - Short-lived CDN links no longer cut playback. SportStream's Bunny links are
