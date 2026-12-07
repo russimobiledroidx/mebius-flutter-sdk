@@ -370,10 +370,11 @@ class MebiusPlayer {
         progress: progress,
         ahead: ahead == null ? null : Duration(milliseconds: ahead.toInt()),
         flv: flv,
+        targetDuration: _engine.targetDuration,
       );
       if (skip != null && !_recovering && !_opening) {
-        await _engine.skipAhead(skip);
-        if (flv) {
+        // A seek that was not made reloaded nothing: no reset, no check.
+        if (await _engine.skipAhead(skip) && flv) {
           // The FLV response was reloaded: its buffered end (the stall
           // detector's progress) and playhead start over.
           _stall.reset();

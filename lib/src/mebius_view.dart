@@ -52,9 +52,18 @@ class MebiusView extends StatefulWidget {
   State<MebiusView> createState() => _MebiusViewState();
 }
 
+/// Wait before trying a renderer that failed to initialize again.
+const Duration _kRendererRetry = Duration(seconds: 1);
+
+/// Retries after a failed renderer initialize, before waiting for the next
+/// source change or rebuild instead.
+const int _kRendererRetries = 3;
+
 class _MebiusViewState extends State<MebiusView> {
   RTCVideoRenderer? _renderer;
   bool _rendererPending = false;
+  Timer? _rendererRetry;
+  int _rendererFailures = 0;
 
   /// The player's engine announces when the picture's source changed (a
   /// route opened, a short-lived CDN link refreshed); the view follows on its
@@ -123,13 +132,24 @@ class _MebiusViewState extends State<MebiusView> {
     try {
       await renderer.initialize();
     } on Object catch (_) {
-      // No texture this time. Not pending any more, so the next build
-      // (or source change) tries again.
+      // No texture this time. Tried again shortly, a few times, then on the
+      // next source change or rebuild.
       _rendererPending = false;
       unawaited(renderer.dispose().catchError((Object _) {}));
+      if (mounted &&
+          _swaps == swaps &&
+          ++_rendererFailures <= _kRendererRetries) {
+        _rendererRetry?.cancel();
+        _rendererRetry = Timer(_kRendererRetry, () {
+          if (mounted) {
+            _refreshSources();
+          }
+        });
+      }
       return;
     }
     _rendererPending = false;
+    _rendererFailures = 0;
     // Detached or rebound meanwhile: not this binding's renderer any more.
     if (!mounted || _renderer != null || _swaps != swaps) {
       await renderer.dispose();
@@ -140,6 +160,9 @@ class _MebiusViewState extends State<MebiusView> {
   }
 
   void _detach() {
+    _rendererRetry?.cancel();
+    _rendererRetry = null;
+    _rendererFailures = 0;
     _swaps?.removeListener(_refreshSources);
     _swaps = null;
     _renderer?.srcObject = null;

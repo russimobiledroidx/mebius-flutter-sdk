@@ -10,26 +10,35 @@
   - Relative to where the platform player settled, not a fixed distance: it
     picks about three segments itself, and a 2 s-GOP app host and an 8 s-GOP
     OBS host differ by 18 s there. Skipping closer would make it stall again.
-  - The baseline never goes below `kHlsBaselineFloor` (6 s) /
-    `kFlvBaselineFloor` (1 s). The buffer drains during an outage before the
+  - The baseline never goes below `kHlsBaselineFloor` (6 s, or two target
+    durations when the playlist names a longer one) / `kFlvBaselineFloor`
+    (1 s). The buffer drains during an outage before the
     picture stalls, and a slow link refills it slowly afterwards; readings
     from either used to become the baseline (0-3 s on a 2 s-segment stream),
     and every later skip then landed that close to the edge and stalled
     again. A stall before the baseline is set restarts the warm-up, and the
     baseline is the second-lowest reading of its window, so one stale poll
     (Android's HLS fallback reads the buffer once a second, against a window
-    that slides a segment at a time) cannot pull it a segment low.
+    that slides a segment at a time) cannot pull it a segment low. On 2 s
+    segments a viewer can therefore stay up to ~5 s further behind than the
+    edge-most point the player opened at (the floor plus the 3 s threshold):
+    bounded, and the price of not stalling after a skip.
   - HLS seeks inside what is already buffered (the picture jumps, nothing is
     fetched). A live FLV response cannot be seeked, so ExoPlayer reloads it
     from the CDN's newest keyframe (about 1-1.5 s of frozen picture). On a
     long-GOP stream (OBS, 5-8 s) that keyframe can be older than the drift,
     so each reload is checked: if the delay did not drop by at least
     `kFlvReloadGain` (1 s), the cooldown doubles, up to
-    `kCatchUpCooldownMax` (5 min). A reload that paid resets it.
+    `kCatchUpCooldownMax` (5 min), and the baseline stays where it was
+    before the reload rather than where the old keyframe put it, so the next
+    attempt can win the delay back. A reload that paid resets the cooldown.
+    A seek that could not be made (player gone) is not treated as a reload.
   - At most once per `kCatchUpCooldown` (20 s); never before the route has
     settled (~18 s after an open); never on a VOD (a stream with a real
     duration) or the real-time route. A stall right after a catch-up moves the
-    baseline back by the threshold, so it cannot loop.
+    baseline back by the threshold, so it cannot loop; once per baseline (it
+    does not ratchet), and back to the measured value after
+    `kBaselineDecay` (3 min) without a stall.
   - Measured afresh whenever the picture's source changes, including a
     short-lived CDN link refresh replacing the platform player.
   - The seek goes through the platform interface: `VideoPlayerController.seekTo`
@@ -39,8 +48,10 @@
 - A route that delivers nothing is reopened sooner. The real-time route and
   HTTP-FLV: 6 s instead of 10 s (`kStallRecoveryTimeout`). Live HLS: 1.5
   target durations, at least 6 s, read from the playlist's
-  `#EXT-X-TARGETDURATION` when the open probe gets a media playlist; 10 s
-  (`kHlsStallTimeoutUnknown`) when it names none (a multivariant playlist).
+  `#EXT-X-TARGETDURATION`. The open probe reads the start of the playlist
+  (64 KiB, 2 s at most); a multivariant playlist (a laddered tenant's
+  `/d/wide`) names none, so its first variant is fetched for it (one GET,
+  the same budget). 10 s (`kHlsStallTimeoutUnknown`) when neither names one.
   6 s flat was shorter than one 5-8 s segment takes on a slow link, and the
   reopen started three segments behind again: a teardown loop. Shorter
   freezes are left to the platform player, and the delay they add is taken
@@ -54,7 +65,8 @@
   follows a route opening, recovery and fallback on its own (the engine's
   `controllerSwaps` now also fires when a route's picture is ready), and never
   renders a released platform player. A WebRTC renderer that fails to
-  initialize is tried again on the next build instead of never.
+  initialize is tried again after 1 s (three times, then on the next source
+  change or rebuild) instead of never.
 
 ## 0.8.6
 

@@ -26,7 +26,8 @@ import 'dart:convert' show utf8;
 import 'dart:typed_data' show BytesBuilder;
 
 import 'package:http/http.dart' as http;
-import 'package:mebius/src/internal/recovery.dart' show targetDurationOf;
+import 'package:mebius/src/internal/recovery.dart'
+    show firstVariantOf, targetDurationOf;
 import 'package:mebius/src/mebius_error.dart';
 
 /// Result of a successful SDP exchange with the gateway.
@@ -247,7 +248,9 @@ class GatewaySignaling {
   /// is refreshed from it), or null when the client does not report it.
   ///
   /// With [onTargetDuration] (an HLS route), the start of the playlist is
-  /// read and its `#EXT-X-TARGETDURATION` reported, when it names one.
+  /// read and its `#EXT-X-TARGETDURATION` reported, when it names one. A
+  /// multivariant playlist (a laddered tenant's `/d/wide`) names none: its
+  /// first variant is fetched for it, one GET within the same budget.
   Future<Uri?> ensureScaleReachable(
     String streamId, [
     String? url,
@@ -262,7 +265,15 @@ class GatewaySignaling {
       read: (response) async {
         final ok = response.statusCode >= 200 && response.statusCode < 300;
         if (onTargetDuration != null && ok) {
-          final target = targetDurationOf(await _playlistHead(response.stream));
+          final head = await _playlistHead(response.stream);
+          final target = targetDurationOf(head) ??
+              await _variantTargetDuration(
+                head,
+                switch (response) {
+                  http.BaseResponseWithUrl(:final url) => url,
+                  _ => Uri.parse(url ?? scalePlaylistUrl(streamId)),
+                },
+              );
           if (target != null) {
             onTargetDuration(target);
           }
@@ -288,6 +299,34 @@ class GatewaySignaling {
       http.BaseResponseWithUrl(:final url) => url,
       _ => null,
     };
+  }
+
+  /// The target duration of [master]'s first variant, resolved against
+  /// [base]; null when it lists none or it cannot be had within
+  /// [kPlaylistReadTimeout].
+  Future<Duration?> _variantTargetDuration(String master, Uri base) async {
+    final variant = firstVariantOf(master);
+    if (variant == null) {
+      return null;
+    }
+    try {
+      final fetch = _send(
+        'GET',
+        base.resolve(variant).toString(),
+        read: (response) async {
+          if (response.statusCode < 200 || response.statusCode >= 300) {
+            unawaited(response.stream.listen(null, onError: (_) {}).cancel());
+            return null;
+          }
+          return targetDurationOf(await _playlistHead(response.stream));
+        },
+      );
+      // A late failure, after the budget ran out, is nobody's error.
+      unawaited(fetch.then<void>((_) {}, onError: (Object _) {}));
+      return await fetch.timeout(kPlaylistReadTimeout);
+    } on Object catch (_) {
+      return null;
+    }
   }
 
   /// Up to the first 64 KiB of [body], or what arrived in

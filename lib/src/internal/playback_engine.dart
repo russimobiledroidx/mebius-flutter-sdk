@@ -574,6 +574,9 @@ class PlaybackEngine {
   /// named one.
   Duration? _targetDuration;
 
+  /// The serving HLS route's target duration, when its playlist named one.
+  Duration? get targetDuration => _flv ? null : _targetDuration;
+
   /// How long the serving route may stand still before it is reopened.
   Duration get stallTimeout => stallTimeoutFor(
         hls: _videoController != null && !_flv,
@@ -1098,22 +1101,27 @@ class PlaybackEngine {
   /// HLS seeks inside what is buffered. A live FLV response cannot be seeked:
   /// ExoPlayer treats the seek as one to 0 and reloads the response, which
   /// the CDN starts at its newest keyframe. Same result, the live edge.
-  Future<void> skipAhead(Duration by) async {
+  ///
+  /// Resolves whether the seek was made: false when there was no serving
+  /// player, its playhead could not be read, or the seek failed.
+  Future<bool> skipAhead(Duration by) async {
     final controller = _videoController;
     if (controller == null) {
-      return;
+      return false;
     }
     final at = await livePosition(controller);
     if (at == null || _videoController != controller) {
-      return;
+      return false;
     }
     try {
       // `playerId` is marked for tests only, but it is the controller's
       // platform handle and the only way to reach the unclamped seek.
       // ignore: invalid_use_of_visible_for_testing_member
       await VideoPlayerPlatform.instance.seekTo(controller.playerId, at + by);
+      return true;
     } on Object catch (_) {
-      // Torn down meanwhile: nothing to move.
+      // Torn down meanwhile: nothing moved.
+      return false;
     }
   }
 

@@ -116,8 +116,9 @@ void main() {
   });
   // A renderer that failed to initialize left the view waiting for it for
   // good: no picture, and no second attempt.
-  testWidgets('a renderer that fails to initialize is tried again',
-      (tester) async {
+  /// Mocks the WebRTC plugin: `createVideoRenderer` fails while [fails]
+  /// says so. Returns the number of attempts so far.
+  int Function() mockRenderers(bool Function(int attempt) fails) {
     final messenger =
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
     var creates = 0;
@@ -127,7 +128,7 @@ void main() {
         (call) async {
           if (call.method == 'createVideoRenderer') {
             creates += 1;
-            if (creates == 1) {
+            if (fails(creates)) {
               throw PlatformException(code: 'busy');
             }
             return {'textureId': 7};
@@ -150,27 +151,53 @@ void main() {
           null,
         );
     });
-    final broadcaster = MebiusBroadcaster.internal(
-      signaling: GatewaySignaling(
-        gateway: 'https://engine.example',
-        token: 'tok',
-        httpClient: RedirectingClient((url) => (url, 200)),
-      ),
-      video: true,
-      audio: false,
-    );
-    await tester.pumpWidget(MebiusView(broadcaster: broadcaster));
+    return () => creates;
+  }
+
+  MebiusBroadcaster broadcaster() => MebiusBroadcaster.internal(
+        signaling: GatewaySignaling(
+          gateway: 'https://engine.example',
+          token: 'tok',
+          httpClient: RedirectingClient((url) => (url, 200)),
+        ),
+        video: true,
+        audio: false,
+      );
+
+  // A renderer that failed to initialize left the view waiting for it: no
+  // picture until something else rebuilt it.
+  testWidgets('a renderer that fails to initialize is tried again shortly',
+      (tester) async {
+    final creates = mockRenderers((attempt) => attempt == 1);
+    await tester.pumpWidget(MebiusView(broadcaster: broadcaster()));
     await tester.pump();
-    expect(creates, 1);
+    expect(creates(), 1);
     expect(find.byType(RTCVideoView), findsNothing);
 
-    // The next build (the app rebuilding the view) tries again.
-    await tester
-        .pumpWidget(MebiusView(broadcaster: broadcaster, mirror: false));
+    // No rebuild: the view tries again on its own.
+    await tester.pump(const Duration(seconds: 1));
     await tester.pump();
-    expect(creates, 2);
+    expect(creates(), 2);
     expect(find.byType(RTCVideoView), findsOneWidget);
 
     await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('a renderer that keeps failing is tried a few times, then waits',
+      (tester) async {
+    final creates = mockRenderers((_) => true);
+    final b = broadcaster();
+    await tester.pumpWidget(MebiusView(broadcaster: b));
+    for (var i = 0; i < 10; i++) {
+      await tester.pump(const Duration(seconds: 1));
+    }
+    expect(creates(), 4, reason: 'the first attempt and three retries');
+    // A rebuild still tries again.
+    await tester.pumpWidget(MebiusView(broadcaster: b, mirror: false));
+    await tester.pump();
+    expect(creates(), 5);
+
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(seconds: 5));
   });
 }

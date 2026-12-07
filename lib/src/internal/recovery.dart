@@ -45,6 +45,21 @@ Duration stallTimeoutFor({required bool hls, Duration? targetDuration}) {
 
 final RegExp _targetDuration = RegExp(r'#EXT-X-TARGETDURATION:\s*(\d+)');
 
+/// The first variant a multivariant playlist lists (its URI as written,
+/// often relative); null when [playlist] lists none.
+String? firstVariantOf(String playlist) {
+  var next = false;
+  for (final raw in playlist.split('\n')) {
+    final line = raw.trim();
+    if (line.startsWith('#EXT-X-STREAM-INF')) {
+      next = true;
+    } else if (next && line.isNotEmpty && !line.startsWith('#')) {
+      return line;
+    }
+  }
+  return null;
+}
+
 /// The `#EXT-X-TARGETDURATION` of a media playlist; null for anything else.
 Duration? targetDurationOf(String playlist) {
   final seconds = int.tryParse(
@@ -163,11 +178,28 @@ const Duration kFlvCatchUpDrift = Duration(seconds: 2);
 /// outage before the picture stalls, and a slow link refills it slowly
 /// afterwards: readings from either can be near zero, and a skip back to
 /// them stalls again at once. About three 2 s segments, AVPlayer's own
-/// hold-back for them.
+/// hold-back for them; two target durations when the playlist names a
+/// longer one (see [baselineFloorFor]).
 const Duration kHlsBaselineFloor = Duration(seconds: 6);
 
 /// The same for HTTP-FLV, which plays a second or two behind what arrived.
 const Duration kFlvBaselineFloor = Duration(seconds: 1);
+
+/// The floor for a route: [kFlvBaselineFloor] on FLV; on HLS the larger of
+/// [kHlsBaselineFloor] and two target durations, so a skip always leaves at
+/// least two whole segments buffered.
+Duration baselineFloorFor({required bool flv, Duration? targetDuration}) {
+  if (flv) {
+    return kFlvBaselineFloor;
+  }
+  final two = (targetDuration ?? Duration.zero) * 2;
+  return two > kHlsBaselineFloor ? two : kHlsBaselineFloor;
+}
+
+/// Stall-free time after which a baseline raised by stalls after skips goes
+/// back to where it was measured. Without it a session that had a bad minute
+/// kept the larger delay for good.
+const Duration kBaselineDecay = Duration(minutes: 3);
 
 /// Least time between two catch-ups, so a network that keeps dropping is not
 /// answered with a jump every few seconds.
@@ -209,13 +241,17 @@ const int kCatchUpWindow = 5;
 /// second-lowest reading of its window (one stale poll, a segment low, is
 /// ignored) and never below [kHlsBaselineFloor] / [kFlvBaselineFloor]. A
 /// stall soon after a skip means the skip went too close: the baseline
-/// moves back by the threshold.
+/// moves back by the threshold, once per baseline (a second such stall does
+/// not move it further), and returns to the measured value after
+/// [kBaselineDecay] without a stall.
 ///
 /// FLV: a skip is a reload from the CDN's newest keyframe, which on a
 /// long-GOP stream can be older than the drift. The player calls
 /// [reloaded]; if the new baseline is not at least [kFlvReloadGain] below
 /// where the drift was, the reload did not pay and the cooldown doubles (up
-/// to [kCatchUpCooldownMax]). A reload that paid resets it.
+/// to [kCatchUpCooldownMax]) and the baseline stays where it was before the
+/// reload, not where the old keyframe put it, so the next attempt can win the
+/// delay back. A reload that paid resets the cooldown.
 ///
 /// ponytail: no playback-rate catch-up. video_player's speed setter works on
 /// both platforms, but a rate above 1 on AVPlayer live HLS is not reliable
@@ -237,37 +273,59 @@ class LiveEdgeTracker {
   Duration _skipFrom = Duration.zero;
   Duration? _verify;
 
+  /// The baseline as measured (floored), before any raise for a stall.
+  Duration? _measured;
+
+  /// The baseline a pending FLV reload is defending.
+  Duration? _defended;
+  Duration _sinceStall = Duration.zero;
+
   /// Buffer ahead of the playhead once the player settled; null until then.
   Duration? get baseline => _baseline;
 
   /// Feeds one reading: the route's [progress] counter (as the stall detector
   /// gets it) and the buffer [ahead] of the playhead, null when there is none
   /// to read (VOD, the real-time route, an unreadable playhead). [flv] when
-  /// the route is HTTP-FLV.
+  /// the route is HTTP-FLV; [targetDuration] the HLS playlist's, when known.
   ///
   /// Returns how far to move the playhead forward, or null.
   Duration? tick({
     required int progress,
     required Duration? ahead,
     bool flv = false,
+    Duration? targetDuration,
   }) {
     final threshold = flv ? kFlvCatchUpDrift : kHlsCatchUpDrift;
     _age += interval;
     _sinceSkip += interval;
+    _sinceStall += interval;
     final moved = progress > _last;
     _last = max(_last, progress);
-    final baseline = _baseline;
+    var baseline = _baseline;
+    final measured = _measured;
     if (!moved) {
       _window.clear();
+      _sinceStall = Duration.zero;
       if (baseline == null) {
         // Still settling: what follows is a refill, not where it settles.
         _age = Duration.zero;
       }
-      if (_skipped && baseline != null && _sinceSkip <= kCatchUpCooldown) {
-        _baseline = baseline + threshold;
+      if (_skipped &&
+          baseline != null &&
+          measured != null &&
+          _sinceSkip <= kCatchUpCooldown) {
+        final raised = baseline + threshold;
+        final cap = measured + threshold;
+        _baseline = raised < cap ? raised : cap;
       }
       _skipped = false;
       return null;
+    }
+    if (baseline != null &&
+        measured != null &&
+        baseline > measured &&
+        _sinceStall >= kBaselineDecay) {
+      baseline = _baseline = measured;
     }
     if (ahead == null || _age < kCatchUpWarmUp) {
       return null;
@@ -280,18 +338,27 @@ class LiveEdgeTracker {
     final low = sorted.first;
     _window.removeAt(0);
     if (baseline == null) {
-      final floor = flv ? kFlvBaselineFloor : kHlsBaselineFloor;
-      final settled = _baseline = sorted[1] > floor ? sorted[1] : floor;
+      final floor = baselineFloorFor(flv: flv, targetDuration: targetDuration);
+      var settled = sorted[1] > floor ? sorted[1] : floor;
       final from = _verify;
+      final defended = _defended;
+      _verify = null;
+      _defended = null;
       if (from != null) {
-        _verify = null;
-        final doubled = _cooldown * 2;
-        _cooldown = from - settled >= kFlvReloadGain
-            ? kCatchUpCooldown
-            : doubled < kCatchUpCooldownMax
-                ? doubled
-                : kCatchUpCooldownMax;
+        if (from - settled >= kFlvReloadGain) {
+          _cooldown = kCatchUpCooldown;
+        } else {
+          final doubled = _cooldown * 2;
+          _cooldown =
+              doubled < kCatchUpCooldownMax ? doubled : kCatchUpCooldownMax;
+          // The reload landed on an old keyframe. Keep defending the delay
+          // it was meant to win back, for the next attempt.
+          if (defended != null && defended < settled) {
+            settled = defended;
+          }
+        }
       }
+      _baseline = _measured = settled;
       return null;
     }
     final skip = low - baseline;
@@ -311,7 +378,9 @@ class LiveEdgeTracker {
     _last = -1;
     _age = Duration.zero;
     _skipped = false;
+    _defended = _measured ?? _baseline;
     _baseline = null;
+    _measured = null;
     _window.clear();
     _verify = _skipFrom;
   }
@@ -326,5 +395,8 @@ class LiveEdgeTracker {
     _window.clear();
     _cooldown = kCatchUpCooldown;
     _verify = null;
+    _defended = null;
+    _measured = null;
+    _sinceStall = Duration.zero;
   }
 }
