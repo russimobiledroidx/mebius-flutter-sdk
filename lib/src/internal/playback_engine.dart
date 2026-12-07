@@ -571,11 +571,20 @@ class PlaybackEngine {
   bool _flv = false;
 
   /// The serving HLS route's `#EXT-X-TARGETDURATION`, when its playlist
-  /// named one.
+  /// (or, for a multivariant one, its first variant) named one.
   Duration? _targetDuration;
 
-  /// The serving HLS route's target duration, when its playlist named one.
-  Duration? get targetDuration => _flv ? null : _targetDuration;
+  /// [_targetDuration] came from a multivariant playlist's first variant.
+  bool _targetFromVariant = false;
+
+  /// Counts scale opens, so a late variant answer is matched to its own.
+  int _scaleOpens = 0;
+
+  /// The serving HLS route's target duration, for the live-edge floor: only
+  /// when its own (media) playlist named one. A variant's says nothing about
+  /// the rung adaptive bitrate actually plays, which may be a short-GOP one.
+  Duration? get targetDuration =>
+      _flv || _targetFromVariant ? null : _targetDuration;
 
   /// How long the serving route may stand still before it is reopened.
   Duration get stallTimeout => stallTimeoutFor(
@@ -861,10 +870,21 @@ class PlaybackEngine {
         : signaling.deliveryUrl(deliveryPath);
     final url = routeUrl();
     _targetDuration = null;
+    _targetFromVariant = false;
+    final open = ++_scaleOpens;
     final landed = await signaling.ensureScaleReachable(
       streamId,
       url,
-      flv ? null : (target) => _targetDuration = target,
+      flv
+          ? null
+          : (target, {required fromVariant}) {
+              // A variant answers late (it is not awaited): only for this
+              // open, never one since replaced.
+              if (gen == _gen && open == _scaleOpens) {
+                _targetDuration = target;
+                _targetFromVariant = fromVariant;
+              }
+            },
     );
     if (gen != _gen) {
       throw _stopped;

@@ -187,7 +187,9 @@ const Duration kFlvBaselineFloor = Duration(seconds: 1);
 
 /// The floor for a route: [kFlvBaselineFloor] on FLV; on HLS the larger of
 /// [kHlsBaselineFloor] and two target durations, so a skip always leaves at
-/// least two whole segments buffered.
+/// least two whole segments buffered. [targetDuration] is the route's own
+/// media playlist's only: behind a multivariant playlist adaptive bitrate
+/// may play a short-GOP rung, so a variant's sets the stall timeout alone.
 Duration baselineFloorFor({required bool flv, Duration? targetDuration}) {
   if (flv) {
     return kFlvBaselineFloor;

@@ -792,13 +792,14 @@ void main() {
         token: 'tok',
         httpClient: client,
       );
-      Duration? target;
+      final target = Completer<(Duration, bool)>();
       await signaling.ensureScaleReachable(
         's1',
         signaling.deliveryUrl('/d/wide/s1'),
-        (t) => target = t,
+        (t, {required fromVariant}) => target.complete((t, fromVariant)),
       );
-      expect(target, const Duration(seconds: 6));
+      // Reported after the probe returned: the open does not wait for it.
+      expect(await target.future, (const Duration(seconds: 6), true));
       expect(client.requested, hasLength(2), reason: 'one extra GET at most');
     });
 
@@ -826,7 +827,7 @@ void main() {
               .ensureScaleReachable(
                 's1',
                 signaling.deliveryUrl('/d/wide/s1'),
-                (t) => target = t,
+                (t, {required fromVariant}) => target = t,
               )
               .then((_) => done = true),
         );
@@ -952,6 +953,108 @@ void main() {
         ),
         2,
       );
+    });
+
+    // The variant GET used to be awaited before the platform player was
+    // created: a few hundred ms on every laddered open, 2 s when it failed.
+    test('a slow variant fetch does not delay the open', () {
+      final live = _Live(
+        segment: const Duration(seconds: 2),
+        hold: const Duration(seconds: 6),
+      );
+      final platform = _Platform(live);
+      fakeAsync((async) {
+        VideoPlayerPlatform.instance = platform;
+        final player = MebiusPlayer.internal(
+          signaling: GatewaySignaling(
+            gateway: 'https://gw.example',
+            token: 'tok',
+            httpClient: _ScriptedClient((url, _) {
+              if (url.path == '/d/wide/s1') {
+                return Future.value(_Landed(url, 200, _master));
+              }
+              // The variant: never answers.
+              return Completer<http.StreamedResponse>().future;
+            }),
+          ),
+          mode: MebiusPlayerMode.scale,
+          deliveries: const [MebiusDelivery(kind: 'wide', path: '/d/wide/s1')],
+        );
+        unawaited(player.play('s1'));
+        async.elapse(const Duration(milliseconds: 100));
+        expect(platform.opened, 1);
+        unawaited(player.dispose());
+        async.elapse(const Duration(seconds: 30));
+      });
+    });
+
+    // A variant answer that arrives after the route was closed and opened
+    // again belongs to the old open.
+    test('a late variant answer for an older open is ignored', () {
+      final live = _Live(
+        segment: const Duration(seconds: 2),
+        hold: const Duration(seconds: 6),
+      );
+      final platform = _Platform(live);
+      fakeAsync((async) {
+        VideoPlayerPlatform.instance = platform;
+        var variants = 0;
+        final player = MebiusPlayer.internal(
+          signaling: GatewaySignaling(
+            gateway: 'https://gw.example',
+            token: 'tok',
+            httpClient: _ScriptedClient((url, _) async {
+              if (url.path == '/d/wide/s1') {
+                return _Landed(url, 200, _master);
+              }
+              variants += 1;
+              if (variants == 1) {
+                await Future<void>.delayed(const Duration(milliseconds: 1500));
+                return _Landed(url, 200, '#EXTM3U\n#EXT-X-TARGETDURATION:8\n');
+              }
+              return Completer<http.StreamedResponse>().future;
+            }),
+          ),
+          mode: MebiusPlayerMode.scale,
+          deliveries: const [MebiusDelivery(kind: 'wide', path: '/d/wide/s1')],
+        );
+        unawaited(player.play('s1'));
+        async.elapse(const Duration(milliseconds: 500));
+        unawaited(player.stop());
+        async.elapse(const Duration(milliseconds: 100));
+        unawaited(player.play('s1'));
+        async.elapse(const Duration(seconds: 3));
+        expect(variants, 2);
+        expect(player.engine.stallTimeout, kHlsStallTimeoutUnknown);
+        unawaited(player.dispose());
+        async.elapse(const Duration(seconds: 30));
+      });
+    });
+
+    // ABR may play a short-GOP rung of a ladder: a variant's target duration
+    // sets the stall timeout only, never the floor.
+    test("a variant's target duration sets the stall timeout, not the floor",
+        () {
+      for (final (body, paths, floorTarget) in [
+        (_master, {'/d/wide/540p/index.m3u8': (200, _media8)}, null),
+        (_media8, const <String, (int, String)>{}, const Duration(seconds: 8)),
+      ]) {
+        final live = _Live(
+          segment: const Duration(seconds: 2),
+          hold: const Duration(seconds: 6),
+        );
+        final platform = _Platform(live);
+        fakeAsync((async) {
+          VideoPlayerPlatform.instance = platform;
+          final player = _player(body: body, paths: paths);
+          unawaited(player.play('s1'));
+          async.elapse(const Duration(seconds: 1));
+          expect(player.engine.stallTimeout, const Duration(seconds: 12));
+          expect(player.engine.targetDuration, floorTarget);
+          unawaited(player.dispose());
+          async.elapse(const Duration(seconds: 30));
+        });
+      }
     });
 
     test('an HLS route with no target duration is reopened after 10 s', () {
@@ -1157,4 +1260,23 @@ class _Landed extends http.StreamedResponse
 
   @override
   final Uri url;
+}
+
+const _master = '#EXTM3U\n'
+    '#EXT-X-STREAM-INF:BANDWIDTH=1500000\n540p/index.m3u8\n'
+    '#EXT-X-STREAM-INF:BANDWIDTH=800000\n360p/index.m3u8\n';
+
+const _media8 = '#EXTM3U\n#EXT-X-TARGETDURATION:8\n#EXTINF:8,\na.ts\n';
+
+/// Answers each request through [answer], with the request's URL and how many
+/// requests came before it.
+class _ScriptedClient extends http.BaseClient {
+  _ScriptedClient(this.answer);
+
+  final Future<http.StreamedResponse> Function(Uri url, int index) answer;
+  int _count = 0;
+
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) =>
+      answer(request.url, _count++);
 }

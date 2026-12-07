@@ -250,11 +250,14 @@ class GatewaySignaling {
   /// With [onTargetDuration] (an HLS route), the start of the playlist is
   /// read and its `#EXT-X-TARGETDURATION` reported, when it names one. A
   /// multivariant playlist (a laddered tenant's `/d/wide`) names none: its
-  /// first variant is fetched for it, one GET within the same budget.
+  /// first variant is fetched for it, one GET within the same budget, and
+  /// NOT awaited (the open goes on; the answer is reported later, with
+  /// `fromVariant` set, or never).
   Future<Uri?> ensureScaleReachable(
     String streamId, [
     String? url,
-    void Function(Duration targetDuration)? onTargetDuration,
+    void Function(Duration targetDuration, {required bool fromVariant})?
+        onTargetDuration,
   ]) async {
     final response = await _send(
       'GET',
@@ -266,16 +269,23 @@ class GatewaySignaling {
         final ok = response.statusCode >= 200 && response.statusCode < 300;
         if (onTargetDuration != null && ok) {
           final head = await _playlistHead(response.stream);
-          final target = targetDurationOf(head) ??
-              await _variantTargetDuration(
+          final target = targetDurationOf(head);
+          if (target != null) {
+            onTargetDuration(target, fromVariant: false);
+          } else {
+            unawaited(
+              _variantTargetDuration(
                 head,
                 switch (response) {
                   http.BaseResponseWithUrl(:final url) => url,
                   _ => Uri.parse(url ?? scalePlaylistUrl(streamId)),
                 },
-              );
-          if (target != null) {
-            onTargetDuration(target);
+              ).then((variant) {
+                if (variant != null) {
+                  onTargetDuration(variant, fromVariant: true);
+                }
+              }),
+            );
           }
         } else {
           unawaited(response.stream.listen(null, onError: (_) {}).cancel());
