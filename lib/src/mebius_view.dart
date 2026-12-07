@@ -52,18 +52,28 @@ class MebiusView extends StatefulWidget {
   State<MebiusView> createState() => _MebiusViewState();
 }
 
+/// Wait before trying a renderer that failed to initialize again.
+const Duration _kRendererRetry = Duration(seconds: 1);
+
+/// Retries after a failed renderer initialize, before waiting for the next
+/// source change or rebuild instead.
+const int _kRendererRetries = 3;
+
 class _MebiusViewState extends State<MebiusView> {
   RTCVideoRenderer? _renderer;
-  VideoPlayerController? _videoController;
+  bool _rendererPending = false;
+  Timer? _rendererRetry;
+  int _rendererFailures = 0;
 
-  /// The player's engine announces when it replaced its platform player
-  /// (a short-lived CDN link refreshed); the view follows on its own.
+  /// The player's engine announces when the picture's source changed (a
+  /// route opened, a short-lived CDN link refreshed); the view follows on its
+  /// own.
   Listenable? _swaps;
 
   @override
   void initState() {
     super.initState();
-    unawaited(_attach());
+    _attach();
   }
 
   @override
@@ -72,46 +82,87 @@ class _MebiusViewState extends State<MebiusView> {
     if (oldWidget.broadcaster != widget.broadcaster ||
         oldWidget.player != widget.player) {
       _detach();
-      unawaited(_attach());
+      _attach();
     } else {
       _refreshSources();
     }
   }
 
-  Future<void> _attach() async {
-    final usesWebrtc = widget.broadcaster != null ||
-        widget.player?.mode == MebiusPlayerMode.lowLatency;
-    if (usesWebrtc) {
-      final renderer = RTCVideoRenderer();
-      await renderer.initialize();
-      _renderer = renderer;
-    }
+  void _attach() {
     _swaps = widget.player?.engine.controllerSwaps
       ?..addListener(_refreshSources);
     _refreshSources();
+  }
+
+  /// The WebRTC stream to show: the broadcaster's preview, or the player's
+  /// real-time stream while no platform player is serving it.
+  ///
+  /// Decided by the route that is serving, never by the player's mode: a
+  /// real-time player falls back to the CDN on its own (no seat at the
+  /// handshake, WHEP refused, no frames), and a WebRTC surface then had no
+  /// stream: a black picture with sound (0.8.6 and earlier).
+  MediaStream? get _stream {
+    final broadcaster = widget.broadcaster;
+    if (broadcaster != null) {
+      return broadcaster.engine.localStream;
+    }
+    final engine = widget.player?.engine;
+    return engine?.videoController == null ? engine?.remoteStream : null;
+  }
+
+  bool get _wantsRenderer => widget.broadcaster != null || _stream != null;
+
+  void _refreshSources() {
+    if (_wantsRenderer && _renderer == null) {
+      unawaited(_createRenderer());
+    }
+    _renderer?.srcObject = _stream;
     if (mounted) {
       setState(() {});
     }
   }
 
-  void _refreshSources() {
-    final broadcaster = widget.broadcaster;
-    final player = widget.player;
-    if (broadcaster != null) {
-      _renderer?.srcObject = broadcaster.engine.localStream;
-    } else if (player != null) {
-      if (player.mode == MebiusPlayerMode.lowLatency) {
-        _renderer?.srcObject = player.engine.remoteStream;
-      } else {
-        _videoController = player.engine.videoController;
+  Future<void> _createRenderer() async {
+    if (_rendererPending) {
+      return;
+    }
+    _rendererPending = true;
+    final swaps = _swaps;
+    final renderer = RTCVideoRenderer();
+    try {
+      await renderer.initialize();
+    } on Object catch (_) {
+      // No texture this time. Tried again shortly, a few times, then on the
+      // next source change or rebuild.
+      _rendererPending = false;
+      unawaited(renderer.dispose().catchError((Object _) {}));
+      if (mounted &&
+          _swaps == swaps &&
+          ++_rendererFailures <= _kRendererRetries) {
+        _rendererRetry?.cancel();
+        _rendererRetry = Timer(_kRendererRetry, () {
+          if (mounted) {
+            _refreshSources();
+          }
+        });
       }
+      return;
     }
-    if (mounted) {
-      setState(() {});
+    _rendererPending = false;
+    _rendererFailures = 0;
+    // Detached or rebound meanwhile: not this binding's renderer any more.
+    if (!mounted || _renderer != null || _swaps != swaps) {
+      await renderer.dispose();
+      return;
     }
+    _renderer = renderer;
+    _refreshSources();
   }
 
   void _detach() {
+    _rendererRetry?.cancel();
+    _rendererRetry = null;
+    _rendererFailures = 0;
     _swaps?.removeListener(_refreshSources);
     _swaps = null;
     _renderer?.srcObject = null;
@@ -120,8 +171,6 @@ class _MebiusViewState extends State<MebiusView> {
       unawaited(renderer.dispose());
     }
     _renderer = null;
-    // The VideoPlayerController is owned by the player/engine, not by the view.
-    _videoController = null;
   }
 
   @override
@@ -132,18 +181,13 @@ class _MebiusViewState extends State<MebiusView> {
 
   @override
   Widget build(BuildContext context) {
-    final renderer = _renderer;
-    if (renderer != null) {
-      return RTCVideoView(
-        renderer,
-        mirror: widget.mirror,
-        objectFit: widget.fit == BoxFit.cover
-            ? RTCVideoViewObjectFit.RTCVideoViewObjectFitCover
-            : RTCVideoViewObjectFit.RTCVideoViewObjectFitContain,
-      );
-    }
-    final controller = _videoController;
-    if (controller != null && controller.value.isInitialized) {
+    // Read at build time, never cached: recovery and refresh replace it, and
+    // the engine owns (and disposes) it.
+    final controller = widget.player?.engine.videoController;
+    if (controller != null) {
+      if (!controller.value.isInitialized) {
+        return const ColoredBox(color: Color(0xFF000000));
+      }
       return FittedBox(
         fit: widget.fit,
         child: SizedBox(
@@ -151,6 +195,16 @@ class _MebiusViewState extends State<MebiusView> {
           height: controller.value.size.height,
           child: VideoPlayer(controller),
         ),
+      );
+    }
+    final renderer = _renderer;
+    if (renderer != null && _wantsRenderer) {
+      return RTCVideoView(
+        renderer,
+        mirror: widget.mirror,
+        objectFit: widget.fit == BoxFit.cover
+            ? RTCVideoViewObjectFit.RTCVideoViewObjectFitCover
+            : RTCVideoViewObjectFit.RTCVideoViewObjectFitContain,
       );
     }
     return const ColoredBox(color: Color(0xFF000000));

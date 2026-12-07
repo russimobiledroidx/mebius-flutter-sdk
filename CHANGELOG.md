@@ -1,3 +1,74 @@
+## 0.8.7
+
+- The delay of a live CDN route no longer grows. AVPlayer and ExoPlayer resume
+  a stalled live stream where it froze and play on at 1x, so every stall was
+  added to the delay for good; on a shaky network an iPhone viewer (HLS) ended
+  up half a minute behind. The player now measures how far the buffered end is
+  ahead of the playhead and, once that is more than 3 s (HLS)
+  / 2 s (HTTP-FLV) beyond where the route settled after opening
+  (the baseline), moves the playhead forward by the difference.
+  - Relative to where the platform player settled, not a fixed distance: it
+    picks about three segments itself, and a 2 s-GOP app host and an 8 s-GOP
+    OBS host differ by 18 s there. Skipping closer would make it stall again.
+  - The baseline never goes below 6 s on HLS (or two target durations
+    when the route's own media playlist names a longer one; not a
+    variant's, since adaptive bitrate may play a short-GOP rung) and 1 s on
+    HTTP-FLV. The buffer drains during an outage before the
+    picture stalls, and a slow link refills it slowly afterwards; readings
+    from either used to become the baseline (0-3 s on a 2 s-segment stream),
+    and every later skip then landed that close to the edge and stalled
+    again. A stall before the baseline is set restarts the warm-up, and the
+    baseline is the second-lowest reading of its window, so one stale poll
+    (Android's HLS fallback reads the buffer once a second, against a window
+    that slides a segment at a time) cannot pull it a segment low. On 2 s
+    segments a viewer can therefore stay up to ~5 s further behind than the
+    edge-most point the player opened at (the floor plus the 3 s threshold):
+    bounded, and the price of not stalling after a skip.
+  - HLS seeks inside what is already buffered (the picture jumps, nothing is
+    fetched). A live FLV response cannot be seeked, so ExoPlayer reloads it
+    from the CDN's newest keyframe (about 1-1.5 s of frozen picture). On a
+    long-GOP stream (OBS, 5-8 s) that keyframe can be older than the drift,
+    so each reload is checked: if the delay did not drop by at least
+    1 s, the cooldown doubles, up to 5 min, and the baseline stays where it was
+    before the reload rather than where the old keyframe put it, so the next
+    attempt can win the delay back. A reload that paid resets the cooldown.
+    A seek that could not be made (player gone) is not treated as a reload.
+  - At most once per 20 s; never before the route has
+    settled (~18 s after an open); never on a VOD (a stream with a real
+    duration) or the real-time route. A stall right after a catch-up moves the
+    baseline back by the threshold, so it cannot loop; once per baseline (it
+    does not ratchet), and back to the measured value after
+    3 minutes without a stall.
+  - Measured afresh whenever the picture's source changes, including a
+    short-lived CDN link refresh replacing the platform player.
+  - The seek goes through the platform interface: `VideoPlayerController.seekTo`
+    clamps to the ~1 ms duration of a live stream and would send the playhead
+    to the start of the window. `video_player_platform_interface` (`^6.9.0`)
+    is now a direct dependency (it already was a transitive one).
+- A route that delivers nothing is reopened sooner. The real-time route and
+  HTTP-FLV: 6 s instead of 10 s. Live HLS: 1.5
+  target durations, at least 6 s, read from the playlist's
+  `#EXT-X-TARGETDURATION`. The open probe reads the start of the playlist
+  (64 KiB, 2 s at most); a multivariant playlist (a laddered tenant's
+  `/d/wide`) names none, so its first variant is fetched for it (one GET,
+  the same budget, in the background: the open does not wait for it). 10 s
+  when neither names one.
+  6 s flat was shorter than one 5-8 s segment takes on a slow link, and the
+  reopen started three segments behind again: a teardown loop. Shorter
+  freezes are left to the platform player, and the delay they add is taken
+  back as above.
+- `MebiusView` shows the route that is actually serving. It chose its surface
+  from the player's mode, so a real-time player (`createMonitor`, the PK
+  opponent tile) that fell back to the CDN (no seat at the handshake, WHEP
+  refused, no frames in 8 s) showed a WebRTC surface with no stream: a black
+  picture with sound. The platform player's picture now shows whenever one is
+  serving, the WebRTC one only while the real-time stream is. The view also
+  follows a route opening, recovery and fallback on its own (the engine's
+  `controllerSwaps` now also fires when a route's picture is ready), and never
+  renders a released platform player. A WebRTC renderer that fails to
+  initialize is tried again after 1 s (three times, then on the next source
+  change or rebuild) instead of never.
+
 ## 0.8.6
 
 - Short-lived CDN links no longer cut playback. SportStream's Bunny links are

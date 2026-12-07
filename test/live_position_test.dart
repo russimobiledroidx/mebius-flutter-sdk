@@ -173,12 +173,12 @@ void main() {
     });
   }
 
-  test('a truly frozen platform playhead still recovers at ~10–12 s', () {
+  test('a truly frozen platform playhead still recovers at ~6–8 s', () {
     Duration frozen(Duration _) => const Duration(seconds: 30);
     expect(
       _watch(
         _LivePlatform(positionAt: frozen),
-        watch: const Duration(seconds: 9),
+        watch: const Duration(seconds: 7),
       ).opens,
       1,
     );

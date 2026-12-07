@@ -251,7 +251,32 @@ void main() {
       watch: const Duration(minutes: 4),
       expectations: (r, _) {
         expect(r.platform.opened, 2);
-        expect(r.player.engine.controllerSwaps.value, 1);
+        // The open, then the refresh.
+        expect(r.player.engine.controllerSwaps.value, 2);
+      },
+    );
+  });
+
+  // The tracker's baseline is where the OLD player settled; the new one opens
+  // at its own distance from the edge. Kept, a swap read as drift (a jump)
+  // or hid a real one.
+  test('Bunny: a refresh starts the live-edge measurement over', () {
+    _play(
+      _wide,
+      (url) => (_bunny('s'), 200),
+      watch: const Duration(minutes: 4),
+      during: {
+        const Duration(seconds: 100): (r) {
+          final edge = r.player.liveEdge;
+          for (var i = 1; i <= 10; i++) {
+            edge.tick(progress: 1 << 40 + i, ahead: const Duration(seconds: 8));
+          }
+          expect(edge.baseline, isNotNull);
+        },
+      },
+      expectations: (r, _) {
+        expect(r.platform.opened, 2);
+        expect(r.player.liveEdge.baseline, isNull);
       },
     );
   });
@@ -287,7 +312,7 @@ void main() {
     _play(
       _wide,
       (url) => (_bunny('s'), refuse ? 403 : 200),
-      watch: const Duration(seconds: 37),
+      watch: const Duration(seconds: 34),
       during: {
         const Duration(seconds: 30): (r) {
           refuse = true;
@@ -303,7 +328,7 @@ void main() {
         expect(r.platform.opened, 1);
         expect(r.count(MebiusPlayerEventType.buffering), 1);
         // No progress from the failed player: the stall detector reopens
-        // the route ~10 s after the failure, as for any dead route.
+        // the route ~6 s after the failure, as for any dead route.
         async.elapse(const Duration(seconds: 10));
         expect(r.count(MebiusPlayerEventType.buffering), 2);
       },
@@ -366,7 +391,8 @@ void main() {
                       : 1,
                 ),
               );
-              expect(r.player.engine.controllerSwaps.value, 0);
+              // The open only: never a refresh.
+              expect(r.player.engine.controllerSwaps.value, 1);
               expect(r.events, [
                 MebiusPlayerEventType.buffering,
                 MebiusPlayerEventType.playing,

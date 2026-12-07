@@ -19,10 +19,13 @@ import 'package:flutter_webrtc/flutter_webrtc.dart';
 import 'package:mebius/src/internal/broadcast_engine.dart'
     show OpenPeerConnection, peerConfiguration;
 import 'package:mebius/src/internal/gateway_signaling.dart';
+import 'package:mebius/src/internal/recovery.dart' show stallTimeoutFor;
 import 'package:mebius/src/internal/signed_link.dart';
 import 'package:mebius/src/mebius_delivery.dart';
 import 'package:mebius/src/mebius_error.dart';
 import 'package:video_player/video_player.dart';
+import 'package:video_player_platform_interface/video_player_platform_interface.dart'
+    show VideoPlayerPlatform;
 
 /// Internal selector for the playback pipeline.
 enum PlaybackPipeline {
@@ -71,6 +74,11 @@ const Duration kHlsInitializeTimeout = Duration(seconds: 20);
 /// Upper bound on `initialize()` for the FLV route, which opens in about half
 /// a second when it works.
 const Duration kFlvInitializeTimeout = Duration(seconds: 15);
+
+/// Longest duration a live stream reads as. A live stream has none:
+/// ExoPlayer's TIME_UNSET and AVPlayer's indefinite time both come through
+/// video_player as about 1 ms. Anything longer is a VOD.
+const Duration kLiveDurationMax = Duration(seconds: 1);
 
 /// Whether an HLS route that has not shown a frame yet is still loading.
 ///
@@ -562,6 +570,28 @@ class PlaybackEngine {
   /// The serving scale route is the buffered `fast` route (HTTP-FLV).
   bool _flv = false;
 
+  /// The serving HLS route's `#EXT-X-TARGETDURATION`, when its playlist
+  /// (or, for a multivariant one, its first variant) named one.
+  Duration? _targetDuration;
+
+  /// [_targetDuration] came from a multivariant playlist's first variant.
+  bool _targetFromVariant = false;
+
+  /// Counts scale opens, so a late variant answer is matched to its own.
+  int _scaleOpens = 0;
+
+  /// The serving HLS route's target duration, for the live-edge floor: only
+  /// when its own (media) playlist named one. A variant's says nothing about
+  /// the rung adaptive bitrate actually plays, which may be a short-GOP one.
+  Duration? get targetDuration =>
+      _flv || _targetFromVariant ? null : _targetDuration;
+
+  /// How long the serving route may stand still before it is reopened.
+  Duration get stallTimeout => stallTimeoutFor(
+        hls: _videoController != null && !_flv,
+        targetDuration: _targetDuration,
+      );
+
   /// Forward movement of the serving HLS route's playhead, and the timer that
   /// samples it. Both belong to one controller and go with it in [_release].
   ForwardProgress _forward = ForwardProgress();
@@ -573,8 +603,10 @@ class PlaybackEngine {
   Timer? _refresh;
   bool _refreshing = false;
 
-  /// Bumped each time a refresh replaces the serving player. `MebiusView`
-  /// listens, so the new picture shows without the app rebuilding anything.
+  /// Bumped each time the picture's source changes: a route opened (platform
+  /// player ready, or the real-time stream arrived), or a refresh replaced
+  /// the serving player. `MebiusView` listens, so the right surface shows
+  /// without the app rebuilding anything.
   final ValueNotifier<int> controllerSwaps = ValueNotifier<int>(0);
 
   /// Jitter for the refresh time. Replaced in tests.
@@ -791,6 +823,7 @@ class PlaybackEngine {
     pc.onTrack = (event) {
       if (_pc == pc && event.streams.isNotEmpty) {
         _remoteStream = event.streams.first;
+        controllerSwaps.value += 1;
       }
       // Each new audio track (first open, reopen, recovery) gets the volume
       // set before it arrived.
@@ -836,7 +869,23 @@ class PlaybackEngine {
         ? signaling.scalePlaylistUrl(streamId)
         : signaling.deliveryUrl(deliveryPath);
     final url = routeUrl();
-    final landed = await signaling.ensureScaleReachable(streamId, url);
+    _targetDuration = null;
+    _targetFromVariant = false;
+    final open = ++_scaleOpens;
+    final landed = await signaling.ensureScaleReachable(
+      streamId,
+      url,
+      flv
+          ? null
+          : (target, {required fromVariant}) {
+              // A variant answers late (it is not awaited): only for this
+              // open, never one since replaced.
+              if (gen == _gen && open == _scaleOpens) {
+                _targetDuration = target;
+                _targetFromVariant = fromVariant;
+              }
+            },
+    );
     if (gen != _gen) {
       throw _stopped;
     }
@@ -885,6 +934,9 @@ class PlaybackEngine {
     }
     await controller.setVolume(_volume);
     await controller.play();
+    if (gen == _gen && _videoController == controller) {
+      controllerSwaps.value += 1;
+    }
     if (!flv && gen == _gen && _videoController == controller) {
       _sampleForward(controller);
       unawaited(_track(streamId, routeUrl, rungPath, landed, controller, gen));
@@ -1058,6 +1110,41 @@ class PlaybackEngine {
     });
   }
 
+  /// Moves the serving CDN route's playhead [by] forward: the delay a stall
+  /// added, which the platform player would otherwise keep for the rest of
+  /// the session (see `LiveEdgeTracker`).
+  ///
+  /// Through the platform interface, not `VideoPlayerController.seekTo`: that
+  /// clamps the target to `value.duration`, which is ~1 ms on a live stream,
+  /// and would send the playhead to the start of the live window.
+  ///
+  /// HLS seeks inside what is buffered. A live FLV response cannot be seeked:
+  /// ExoPlayer treats the seek as one to 0 and reloads the response, which
+  /// the CDN starts at its newest keyframe. Same result, the live edge.
+  ///
+  /// Resolves whether the seek was made: false when there was no serving
+  /// player, its playhead could not be read, or the seek failed.
+  Future<bool> skipAhead(Duration by) async {
+    final controller = _videoController;
+    if (controller == null) {
+      return false;
+    }
+    final at = await livePosition(controller);
+    if (at == null || _videoController != controller) {
+      return false;
+    }
+    try {
+      // `playerId` is marked for tests only, but it is the controller's
+      // platform handle and the only way to reach the unclamped seek.
+      // ignore: invalid_use_of_visible_for_testing_member
+      await VideoPlayerPlatform.instance.seekTo(controller.playerId, at + by);
+      return true;
+    } on Object catch (_) {
+      // Torn down meanwhile: nothing moved.
+      return false;
+    }
+  }
+
   /// Stops playback and releases resources. Any open still in flight is
   /// retired with it.
   Future<void> stop() async {
@@ -1108,7 +1195,8 @@ class PlaybackEngine {
   Future<void> setVolume(double volume) async {
     _volume = volume.clamp(0.0, maxVolume);
     await _videoController?.setVolume(min(_volume, 1));
-    for (final track in _remoteStream?.getAudioTracks() ?? <MediaStreamTrack>[]) {
+    for (final track
+        in _remoteStream?.getAudioTracks() ?? <MediaStreamTrack>[]) {
       await _applyTrackVolume(track);
     }
   }
@@ -1190,6 +1278,15 @@ class PlaybackEngine {
           forwardMs: _forward.totalMs,
           bufferedEnd: bufferedEnd,
         ),
+        // For the live-edge catch-up: the buffer ahead of the real playhead,
+        // on a live route only. A live stream has no duration (ExoPlayer's
+        // TIME_UNSET, AVPlayer's indefinite time, both read as ~1 ms here); a
+        // VOD has its length and is never moved.
+        if (position != null &&
+            v.buffered.isNotEmpty &&
+            v.duration <= kLiveDurationMax)
+          'ahead': (bufferedEnd - position).inMilliseconds,
+        if (flv) 'flv': 1,
       };
     }
     return const {};
