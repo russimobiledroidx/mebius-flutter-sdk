@@ -28,3 +28,6 @@ packages/
 
 # Stray local Android scaffold (holds local.properties); this package has no native code.
 /android/
+
+# Internal plans: kept in the repo, not shipped (pub warns on the plural dir name).
+docs/
