@@ -174,28 +174,36 @@ const Duration kHlsCatchUpDrift = Duration(seconds: 3);
 /// the drift, so a reload is checked afterwards (see [LiveEdgeTracker]).
 const Duration kFlvCatchUpDrift = Duration(seconds: 2);
 
-/// Least buffer the tracker settles for on HLS. The buffer drains during an
-/// outage before the picture stalls, and a slow link refills it slowly
-/// afterwards: readings from either can be near zero, and a skip back to
-/// them stalls again at once. About three 2 s segments, AVPlayer's own
-/// hold-back for them; two target durations when the playlist names a
-/// longer one (see [baselineFloorFor]).
+/// Least buffer the tracker settles for on HLS when the playlist's target
+/// duration is unknown (a multivariant playlist names none, and its rungs
+/// may be an 8 s-GOP OBS stream). The buffer drains during an outage before
+/// the picture stalls, and a slow link refills it slowly afterwards:
+/// readings from either can be near zero, and a skip back to them stalls
+/// again at once. With a known target duration the floor is two of them
+/// (see [baselineFloorFor]).
 const Duration kHlsBaselineFloor = Duration(seconds: 6);
 
 /// The same for HTTP-FLV, which plays a second or two behind what arrived.
 const Duration kFlvBaselineFloor = Duration(seconds: 1);
 
-/// The floor for a route: [kFlvBaselineFloor] on FLV; on HLS the larger of
-/// [kHlsBaselineFloor] and two target durations, so a skip always leaves at
-/// least two whole segments buffered. [targetDuration] is the route's own
-/// media playlist's only: behind a multivariant playlist adaptive bitrate
-/// may play a short-GOP rung, so a variant's sets the stall timeout alone.
+/// The floor for a route: [kFlvBaselineFloor] on FLV; on HLS two target
+/// durations, so a skip always leaves two whole segments buffered, and
+/// [kHlsBaselineFloor] when the target duration is unknown.
+/// [targetDuration] is the route's own media playlist's only: behind a
+/// multivariant playlist adaptive bitrate may play a short-GOP rung, so a
+/// variant's sets the stall timeout alone.
+///
+/// Until 0.8.8 the HLS floor never went below 6 s, so after a stall a
+/// 2 s-segment app host was brought back to 6 s of buffer, not to the
+/// 4-5 s the player itself had settled at. Two segments still leave a whole
+/// segment of slack for the next one to arrive; if a skip to it does stall,
+/// [LiveEdgeTracker] moves the baseline back by the drift threshold (the
+/// hysteresis).
 Duration baselineFloorFor({required bool flv, Duration? targetDuration}) {
   if (flv) {
     return kFlvBaselineFloor;
   }
-  final two = (targetDuration ?? Duration.zero) * 2;
-  return two > kHlsBaselineFloor ? two : kHlsBaselineFloor;
+  return targetDuration == null ? kHlsBaselineFloor : targetDuration * 2;
 }
 
 /// Stall-free time after which a baseline raised by stalls after skips goes
@@ -241,7 +249,8 @@ const int kCatchUpWindow = 5;
 /// (the low then is the buffer running dry, not the stream), and before the
 /// baseline is set it restarts the warm-up too. The baseline is the
 /// second-lowest reading of its window (one stale poll, a segment low, is
-/// ignored) and never below [kHlsBaselineFloor] / [kFlvBaselineFloor]. A
+/// ignored) and never below [baselineFloorFor] (two target durations on
+/// HLS, [kHlsBaselineFloor] when unknown; [kFlvBaselineFloor] on FLV). A
 /// stall soon after a skip means the skip went too close: the baseline
 /// moves back by the threshold, once per baseline (a second such stall does
 /// not move it further), and returns to the measured value after

@@ -398,47 +398,54 @@ void main() {
             (0, 8), (2, 8), (4, 8), // in the warm-up
             (8, 12), (10, 12), (12, 12), // while the window fills
           ]) {
-            test(
-                'download ${download.inMilliseconds} ms, phase $phase ms, '
-                '${length}s outage at ${at}s: a later skip does not stall', () {
-              final live = _Live(
-                segment: const Duration(seconds: 2),
-                hold: const Duration(seconds: 6),
-                download: download,
-              )..t += Duration(milliseconds: phase);
-              final edge = LiveEdgeTracker();
-              _run(
-                live,
-                edge,
-                watch: const Duration(minutes: 1),
-                during: {
-                  Duration(seconds: at): () =>
-                      live.outage(Duration(seconds: length)),
-                },
-              );
-              // The outcome, not the number: a later outage and its skip.
-              final before = live.stalls;
-              live.lowAfterSkip = null;
-              final skips = _run(
-                live,
-                edge,
-                watch: const Duration(minutes: 3),
-                during: {
-                  Duration.zero: () => live.outage(const Duration(seconds: 20)),
-                },
-              );
-              expect(skips, isNotEmpty, reason: 'the drift is taken back');
-              expect(
-                live.stalls - before,
-                1,
-                reason: 'only the outage itself, not the skip',
-              );
-              expect(
-                live.lowAfterSkip,
-                greaterThanOrEqualTo(live.segment),
-                reason: 'a skip leaves at least a segment buffered',
-              );
-            });
+            // Unknown: the 6 s floor. 2 s: the 4 s floor of two segments.
+            for (final target in const [null, Duration(seconds: 2)]) {
+              test(
+                  'download ${download.inMilliseconds} ms, phase $phase ms, '
+                  '${length}s outage at ${at}s, target ${target?.inSeconds}: '
+                  'a later skip does not stall', () {
+                final live = _Live(
+                  segment: const Duration(seconds: 2),
+                  hold: const Duration(seconds: 6),
+                  download: download,
+                )..t += Duration(milliseconds: phase);
+                final edge = LiveEdgeTracker();
+                _run(
+                  live,
+                  edge,
+                  watch: const Duration(minutes: 1),
+                  targetDuration: target,
+                  during: {
+                    Duration(seconds: at): () =>
+                        live.outage(Duration(seconds: length)),
+                  },
+                );
+                // The outcome, not the number: a later outage and its skip.
+                final before = live.stalls;
+                live.lowAfterSkip = null;
+                final skips = _run(
+                  live,
+                  edge,
+                  watch: const Duration(minutes: 3),
+                  targetDuration: target,
+                  during: {
+                    Duration.zero: () =>
+                        live.outage(const Duration(seconds: 20)),
+                  },
+                );
+                expect(skips, isNotEmpty, reason: 'the drift is taken back');
+                expect(
+                  live.stalls - before,
+                  1,
+                  reason: 'only the outage itself, not the skip',
+                );
+                expect(
+                  live.lowAfterSkip,
+                  greaterThanOrEqualTo(live.segment),
+                  reason: 'a skip leaves at least a segment buffered',
+                );
+              });
+            }
           }
         }
       }
@@ -723,14 +730,21 @@ void main() {
       expect(edge.baseline, const Duration(seconds: 8));
     });
 
-    test('the HLS floor is two target durations when that is more', () {
+    test('the HLS floor is two target durations, 6 s when unknown', () {
       expect(baselineFloorFor(flv: false), kHlsBaselineFloor);
       expect(
         baselineFloorFor(
           flv: false,
           targetDuration: const Duration(seconds: 2),
         ),
-        kHlsBaselineFloor,
+        const Duration(seconds: 4),
+      );
+      expect(
+        baselineFloorFor(
+          flv: false,
+          targetDuration: const Duration(seconds: 3),
+        ),
+        const Duration(seconds: 6),
       );
       expect(
         baselineFloorFor(
@@ -743,6 +757,27 @@ void main() {
         baselineFloorFor(flv: true, targetDuration: const Duration(seconds: 4)),
         kFlvBaselineFloor,
       );
+    });
+
+    test('a 2 s-target stream keeps the closer baseline it settled at', () {
+      Duration? settle(Duration? target) {
+        final edge = LiveEdgeTracker();
+        for (var i = 1; i <= 10; i++) {
+          edge.tick(
+            progress: i * 2000,
+            ahead: const Duration(milliseconds: 4500),
+            targetDuration: target,
+          );
+        }
+        return edge.baseline;
+      }
+
+      // Two segments of buffer is above the 4 s floor: kept, not raised to 6.
+      expect(
+        settle(const Duration(seconds: 2)),
+        const Duration(milliseconds: 4500),
+      );
+      expect(settle(null), kHlsBaselineFloor, reason: 'unknown: still 6 s');
     });
 
     test('no reading of the buffer (VOD, real-time route) never skips', () {
