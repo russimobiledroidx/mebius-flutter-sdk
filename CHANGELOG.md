@@ -1,3 +1,13 @@
+## 0.8.8
+
+- Live HLS: after a stall, the catch-up now brings the viewer back to two
+  target durations of buffer (4 s on a 2 s-target playlist) instead of never
+  less than 6 s, when the player itself had settled that close. The 3 s drift
+  threshold, the 20 s cooldown and the "stalled right after a skip: keep more
+  buffer next time" step are unchanged, so a skip that lands too close is
+  backed off once rather than repeated. Unknown target duration (a
+  multivariant playlist): still 6 s.
+
 ## 0.8.7
 
 - The delay of a live CDN route no longer grows. AVPlayer and ExoPlayer resume
