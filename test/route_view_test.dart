@@ -193,7 +193,7 @@ void main() {
     }
     expect(creates(), 4, reason: 'the first attempt and three retries');
     // A rebuild still tries again.
-    await tester.pumpWidget(MebiusView(broadcaster: b, mirror: false));
+    await tester.pumpWidget(MebiusView(broadcaster: b, mirror: true));
     await tester.pump();
     expect(creates(), 5);
 

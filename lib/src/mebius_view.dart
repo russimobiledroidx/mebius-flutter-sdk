@@ -24,7 +24,7 @@ class MebiusView extends StatefulWidget {
   const MebiusView({
     required MebiusBroadcaster this.broadcaster,
     this.fit = BoxFit.contain,
-    this.mirror = true,
+    this.mirror = false,
     super.key,
   }) : player = null;
 
@@ -45,7 +45,8 @@ class MebiusView extends StatefulWidget {
   /// How the video should be inscribed into the widget's bounds.
   final BoxFit fit;
 
-  /// Whether to mirror the video horizontally (typical for a selfie preview).
+  /// Whether to mirror the video horizontally. Off by default: the preview
+  /// shows the same true image viewers get; pass true for a selfie-style view.
   final bool mirror;
 
   @override

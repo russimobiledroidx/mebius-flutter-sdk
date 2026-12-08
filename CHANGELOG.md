@@ -1,3 +1,9 @@
+## Unreleased
+
+- `MebiusView(broadcaster:)` no longer mirrors by default (`mirror` now
+  defaults to `false`): the broadcaster's preview shows the same true image
+  its viewers get. Pass `mirror: true` for a selfie-style preview.
+
 ## 0.8.7
 
 - The delay of a live CDN route no longer grows. AVPlayer and ExoPlayer resume
